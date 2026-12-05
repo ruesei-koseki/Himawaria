@@ -77,7 +77,7 @@ def setup_logging(
 # 定数
 # ---------------------------------------------------------------------------
 SYSTEM_MARKERS = frozenset({"!good", "!bad"})
-NOISE_PREFIXES = ("!command", "通知:")  # 会話ではない行 (コマンド・通知)。学習から除く
+NOISE_PREFIXES = ()
 BOT_SPEAKERS = frozenset({"!", "!output", "bot", "init"})
 BOT_OUTPUT_SPEAKERS = frozenset({"!", "!output"})
 RESERVED_SPEAKERS = frozenset({"!input", "!output", "!system"})
@@ -1712,6 +1712,8 @@ class Himawaria:
                 text_score = self.index.cosine(query_vector, idx)
                 if self._has_good_tag(idx):
                     text_score *= cfg.good_tag_multiplier  # 文字一致の候補と同じ扱い
+                if not _is_user_entry(self.memory["sentence"][idx+1]):
+                    continue
                 candidates.append((text_score, idx))
                 added += 1
                 if added >= cfg.dense_candidates:
