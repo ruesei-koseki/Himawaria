@@ -77,7 +77,7 @@ def setup_logging(
 # 定数
 # ---------------------------------------------------------------------------
 SYSTEM_MARKERS = frozenset({"!good", "!bad"})
-NOISE_PREFIXES = ()
+NOISE_PREFIXES = ("!command", "通知:")  # 会話ではない行 (コマンド・通知)。学習から除く
 BOT_SPEAKERS = frozenset({"!", "!output", "bot", "init"})
 BOT_OUTPUT_SPEAKERS = frozenset({"!", "!output"})
 RESERVED_SPEAKERS = frozenset({"!input", "!output", "!system"})
@@ -1679,6 +1679,8 @@ class Himawaria:
             return False
         if str(response[1]) == str(source[1]):
             return False
+        if str(response[1]) == "!":
+            return False
         return not self._is_duplicate(
             str(response_text),
             str(self.last_input_content or ""),
@@ -1712,11 +1714,6 @@ class Himawaria:
                 text_score = self.index.cosine(query_vector, idx)
                 if self._has_good_tag(idx):
                     text_score *= cfg.good_tag_multiplier  # 文字一致の候補と同じ扱い
-                if not _is_user_entry(self.memory["sentence"][idx+1]) and self.memory["sentence"][idx+1][1] != "!output":
-                    continue
-                if idx+2 < len(self.memory["sentence"]):
-                    if not _is_user_entry(self.memory["sentence"][idx+2]) and self._has_good_tag(idx+2) and self.memory["sentence"][idx+1][1] != "!output":
-                        continue
                 candidates.append((text_score, idx))
                 added += 1
                 if added >= cfg.dense_candidates:
@@ -1754,11 +1751,6 @@ class Himawaria:
         candidates: list[tuple[float, int]] = []
         for score, idx in scored:
             if self._is_valid_pair(idx):
-                if not _is_user_entry(self.memory["sentence"][idx+1]) and self.memory["sentence"][idx+1][1] != "!output":
-                    continue
-                if idx+2 < len(self.memory["sentence"]):
-                    if not _is_user_entry(self.memory["sentence"][idx+2]) and self._has_good_tag(idx+2) and self.memory["sentence"][idx+1][1] != "!output":
-                        continue
                 candidates.append((score, idx))
                 if 0 < limit <= len(candidates):
                     break
