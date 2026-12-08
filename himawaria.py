@@ -103,7 +103,7 @@ class SearchConfig:
     min_tfidf_candidate_score: float = 0.01
     good_tag_multiplier: float = 1.15
     text_score_weight: float = 0.62
-    context_score_weight: float = 0.0  # 0なら文脈スコアは計算自体をスキップ
+    context_score_weight: float = 0.0  # 直近の会話全体 (ユーザー+ボット) と候補の直前の会話の近さ。0なら計算自体をスキップ (評価では改善が見えなかったので既定は無効)
     history_score_weight: float = 0.10
     good_tag_bonus: float = 0.04
     chara_style_weight: float = 0.02
@@ -111,6 +111,10 @@ class SearchConfig:
     near_tie_pool_size: int = 3
     history_decay_weights: tuple[float, ...] = (1.0, 0.5, 0.25, 0.125, 0.0625)
     history_lookback: int = 100  # 履歴スコアで遡る記憶エントリ数の上限
+    history_semantic_ratio: float = 0.5  # 履歴・ボット履歴の採点で、意味の近さを文字の近さの何割として足すか。0で文字だけ
+    bot_history_score_weight: float = 0.05  # 直前のボット発言が、候補の直前のボット発言と近いか。0で無効
+    bot_history_weights: tuple[float, ...] = (1.0, 0.5, 0.25)
+    context_lines: int = 4  # 文脈スコアで見る直近の会話の行数 (ユーザー・ボット両方)
     min_query_matches: int = 2
     min_coverage: float = 0.20  # 異なるトークンが4個以上のときだけ適用
     min_text_score: float = 0.01
@@ -184,6 +188,15 @@ def _is_trainable(text, speaker) -> bool:
 def _is_system_or_marker(entry) -> bool:
     text, speaker = entry[0], str(entry[1])
     return "!system" in speaker or text in SYSTEM_MARKERS or speaker == "!"
+
+
+def _is_bot_entry(entry) -> bool:
+    """ボット自身の (会話としての) 発言か。コマンド行・通知・フィードバックは除く。"""
+    return (
+        len(entry) >= 2
+        and str(entry[1]) in BOT_OUTPUT_SPEAKERS
+        and _is_trainable(entry[0], entry[1])
+    )
 
 
 def _is_user_entry(entry) -> bool:
@@ -439,7 +452,7 @@ class SemanticSpace:
         min_count: int = 2,
         cds: float = 0.75,
         shift: float = 1.0,
-        turn_weight: float = 0.3,
+        turn_weight: float = 0.1,
         max_repeat: int = 2,
         max_vocab: int = 30_000,
         cohesion_threshold: float = 0.4,
@@ -1052,6 +1065,7 @@ class _Candidate:
     good: bool
     context: float = 0.0
     history: float = 0.0
+    bot: float = 0.0
     style: float = 0.0
     semantic: float = 0.0
     final: float = 0.0
@@ -1088,20 +1102,29 @@ class ContextualWordReplacer:
     # (ルールは長くなるが、より限定的になるだけで壊れない)
     MIN_INTERIOR_ANCHOR_CHARS = 3
     RULE_CACHE_SIZE = 4096
-    # 語の途中から強制的に切り出したトークンで置換するときの安全策。
-    # 記憶の中でありふれていて、しかも短い文字列 (「った」「ない」など、文法の断片) は、他の語の一部に
-    # 偶然入っているだけのことが多いので、周辺トークンも2つ以上一致しているときだけ置換する。
-    # それ以外 (「Python」「C++」など、長い内容語) は、周辺が違っていても置換してよい
-    # (入力の語を返信に差し替える、という本来の使い方では、周辺は必ず違うため。話題の中心で頻出でも止めない)
-    FORCED_SPLIT_MIN_CONTEXT = 2
-    FORCED_SPLIT_COMMON_RATIO = 0.05  # この割合以上の発言に出る文字列を「ありふれている」とみなす
-    FORCED_SPLIT_SHORT_CHARS = 3  # この文字数以下を「短い」とみなす
+    # --- 文脈の重視 ---
+    # 置換ルールは、元の発言で「その語の前後にどんな文字が並んでいたか」(文字単位) を覚える。
+    # 語が完全一致しても、記憶内でありふれた語は、周辺の文字も一致するときだけ置換する。
+    # (「そんなにわからない」の「そんなに」だけを取り出したルールが、無関係な文の「そんなに」まで書き換えるのを防ぐ)
+    # 稀な語 (「Python」「C++」など話題の語) は、入力の語を返信に差し替える本来の使い方では
+    # 周辺が必ず違うので、周辺が違っても置換してよい。
+    CONTEXT_WINDOW_CHARS = 12  # ルールに保存する、語の前後それぞれの文字数
+    RARE_WORD_RATIO = 0.01  # この割合未満の発言にしか出ない文字列を「稀な語」とみなす
+    EXACT_MIN_CONTEXT_CHARS = 2  # 稀でない語が完全一致したとき、語に隣接して一致している必要がある文字数 (前後の合計)
+    FUZZY_MIN_CONTEXT_CHARS = 4  # 類似語 (あいまい一致) のとき、同上
+    FORCED_SPLIT_COMMON_RATIO = 0.02  # 1文字の語をルールにしてよいかの判断に使う「ありふれている」の閾値
 
     def _is_common(self, text: str) -> bool:
-        """記憶の中でありふれていて短い文字列か。頻度が分からないとき (commonness_func が無い) は False"""
-        if self.commonness_func is None or len(text) > self.FORCED_SPLIT_SHORT_CHARS:
+        """記憶の中でありふれている文字列か。頻度が分からないとき (commonness_func が無い) は False"""
+        if self.commonness_func is None:
             return False
         return self.commonness_func(text) >= self.FORCED_SPLIT_COMMON_RATIO
+
+    def _is_rare(self, text: str) -> bool:
+        """記憶の中で稀な文字列か。頻度が分からないときは稀とは言えない (安全側＝文脈を要求する)"""
+        if self.commonness_func is None:
+            return False
+        return self.commonness_func(text) < self.RARE_WORD_RATIO
 
     def _is_usable_rule(self, old_tokens: list[str], new_tokens: list[str]) -> bool:
         """文字種に依存せず、誤適用しにくい置換ルールだけを採用する。"""
@@ -1127,8 +1150,8 @@ class ContextualWordReplacer:
             return False
         return max(len(old_text), len(new_text)) <= self.MAX_RULE_CHARS
 
-    def _core_pairs(self, old: str, new: str) -> list[tuple[str, str, bool]]:
-        """入れ替わった部分だけを [(旧, 新, 全体が入れ替わったか)] で取り出す。
+    def _core_pairs(self, old: str, new: str) -> list[tuple[str, str, bool, int]]:
+        """入れ替わった部分だけを [(旧, 新, 全体が入れ替わったか, 旧での開始位置)] で取り出す。
 
         トークンの切れ目が文ごとにずれると、「猫ばかり」→「水泳ばかり」や
         「寿司が好きですよ」→「茶道が好きです」のように、助詞や文末ごと
@@ -1156,7 +1179,7 @@ class ContextualWordReplacer:
             last[1], last[3] = len(old), len(new)
 
         return [
-            (old[i1:i2], new[j1:j2], i1 == 0 and i2 == len(old) and j1 == 0 and j2 == len(new))
+            (old[i1:i2], new[j1:j2], i1 == 0 and i2 == len(old) and j1 == 0 and j2 == len(new), i1)
             for i1, i2, j1, j2 in spans
         ]
 
@@ -1172,81 +1195,114 @@ class ContextualWordReplacer:
         return rules
 
     def _extract_token_replacements(self, before_tokens: list[str], after_tokens: list[str]) -> list[dict]:
-        """トークン単位で置換ペアと、その左右の広い文脈（計12トークン）を抽出する"""
+        """置換ペアと、その前後の文脈 (文字単位) を抽出する。
+
+        文脈はトークン列ではなく元の文の文字列から切り出す。トークンの切れ目は文ごとにずれるので、
+        文字で持った方が照合が安定する。「そんなにわから→意味わから」のように語の一部だけを
+        芯として取り出すときも、芯の直後に「わから」が続いていた、という事実を文脈に含める。
+        """
         replacements = []
+        window = self.CONTEXT_WINDOW_CHARS
+        before_text = "".join(before_tokens)
         matcher = difflib.SequenceMatcher(None, before_tokens, after_tokens)
-        
-        # 24トークンの文脈を見るため、左右に12トークンずつ確保
-        WINDOW_SIZE = 12
-        
+
         for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-            if tag == 'replace':
-                old_tokens = before_tokens[i1:i2]
-                new_tokens = after_tokens[j1:j2]
+            if tag != 'replace':
+                continue
+            old_tokens = before_tokens[i1:i2]
+            new_tokens = after_tokens[j1:j2]
 
-                # 1文字トークンが並んだだけの断片 (「C++」→ C,+,+ / 「CommonLisp」→ C,o,m,m,on,L,i,s,p) は、
-                # 差が出た部分だけ切り出すと「++」→「ommonLisp」のような語として成り立たない切れ端になる。
-                # 隣り合う同じ1文字トークンまで含めて、ひとかたまりの語として扱う。
-                # (チャンネルIDのような長い数字列は、全体が長さ制限を超えるので自然に外れる)
-                fragment_run = len(old_tokens) >= 2 and all(len(tok) == 1 for tok in old_tokens)
-                if fragment_run:
-                    while i1 > 0 and j1 > 0 and len(before_tokens[i1 - 1]) == 1 and before_tokens[i1 - 1] == after_tokens[j1 - 1]:
-                        i1 -= 1
-                        j1 -= 1
-                    while i2 < len(before_tokens) and j2 < len(after_tokens) and len(before_tokens[i2]) == 1 and before_tokens[i2] == after_tokens[j2]:
-                        i2 += 1
-                        j2 += 1
-                    old_tokens = ["".join(before_tokens[i1:i2])]
-                    new_tokens = ["".join(after_tokens[j1:j2])]
+            # 1文字トークンが並んだだけの断片 (「C++」→ C,+,+ / 「CommonLisp」→ C,o,m,m,on,L,i,s,p) は、
+            # 差が出た部分だけ切り出すと語として成り立たない切れ端になる。
+            # 隣り合う同じ1文字トークンまで含めて、ひとかたまりの語として扱う。
+            fragment_run = len(old_tokens) >= 2 and all(len(tok) == 1 for tok in old_tokens)
+            if fragment_run:
+                while i1 > 0 and j1 > 0 and len(before_tokens[i1 - 1]) == 1 and before_tokens[i1 - 1] == after_tokens[j1 - 1]:
+                    i1 -= 1
+                    j1 -= 1
+                while i2 < len(before_tokens) and j2 < len(after_tokens) and len(before_tokens[i2]) == 1 and before_tokens[i2] == after_tokens[j2]:
+                    i2 += 1
+                    j2 += 1
+                old_tokens = ["".join(before_tokens[i1:i2])]
+                new_tokens = ["".join(after_tokens[j1:j2])]
 
-                # 左右6トークンずつの環境（文脈）を保存（インデックスの範囲外はBOS/EOSでパディング）
-                left_context = before_tokens[max(0, i1 - WINDOW_SIZE):i1]
-                if i1 - WINDOW_SIZE < 0:
-                    left_context = ["<BOS>"] * (WINDOW_SIZE - i1) + left_context
+            span_start = len("".join(before_tokens[:i1]))  # 差分の範囲が元の文の何文字目から始まるか
+            span_text = "".join(before_tokens[i1:i2])
 
-                right_context = before_tokens[i2:min(len(before_tokens), i2 + WINDOW_SIZE)]
-                if i2 + WINDOW_SIZE > len(before_tokens):
-                    right_context = right_context + ["<EOS>"] * (i2 + WINDOW_SIZE - len(before_tokens))
-
-                core_pairs = (
-                    [(old_tokens[0], new_tokens[0], True)]  # 断片の並びは、すでに語の単位にしてある
-                    if fragment_run
-                    else self._core_pairs("".join(old_tokens), "".join(new_tokens))
-                )
-                for old_core, new_core, whole in core_pairs:
-                    # 全体が入れ替わっているなら元のトークン列のまま、一部なら芯だけを1語として扱う
-                    # 名前 (登録語) の入れ替えは、文字単位の差分で切らず必ず丸ごと1語として扱う
-                    # (「小関琉聖だった人」→「小関琉聖」が「だった人」の削除になって捨てられるのを防ぐ)
-                    named = "".join(old_tokens) in self.protected_words or "".join(new_tokens) in self.protected_words
-                    rule_old, rule_new = (old_tokens, new_tokens) if (whole or named) else ([old_core], [new_core])
-                    # 置換先は出力の連結にしか使わない (マッチングに使うのは置換元だけ) ので、1つの文字列にまとめる。
-                    # トークナイザが未知語を1文字ずつに分けても (「CommonLisp」→ 9トークン)、トークン数の上限で捨てない
-                    rule_new = ["".join(rule_new)]
-                    if not self._is_usable_rule(rule_old, rule_new):
-                        continue
-                    replacements.append({
-                        "old": rule_old,
-                        "new": rule_new,
-                        "left": left_context,   # 12トークンのリスト
-                        "right": right_context, # 12トークンのリスト
-                        # 発言まるごとの入れ替えか。一部を取り出しただけのルールは、文脈が全部パディングでも
-                        # 「文全体」ではない (「Pythonってどうよ」が1トークンだと、「Python」の前後の文脈が消える)
-                        "whole_sentence": bool(whole or named) and i1 == 0 and i2 == len(before_tokens),
-                    })
+            core_pairs = (
+                [(old_tokens[0], new_tokens[0], True, 0)]  # 断片の並びは、すでに語の単位にしてある
+                if fragment_run
+                else self._core_pairs("".join(old_tokens), "".join(new_tokens))
+            )
+            for old_core, new_core, whole, offset in core_pairs:
+                # 名前 (登録語) の入れ替えは、文字単位の差分で切らず必ず丸ごと1語として扱う
+                named = "".join(old_tokens) in self.protected_words or "".join(new_tokens) in self.protected_words
+                if whole or named:
+                    rule_old, rule_new, offset = old_tokens, new_tokens, 0
+                    core_text = span_text
+                else:
+                    rule_old, rule_new = [old_core], [new_core]
+                    core_text = old_core
+                # 置換先は出力の連結にしか使わない (マッチングに使うのは置換元だけ) ので、1つの文字列にまとめる。
+                rule_new = ["".join(rule_new)]
+                if not self._is_usable_rule(rule_old, rule_new):
+                    continue
+                start = span_start + offset
+                end = start + len(core_text)
+                replacements.append({
+                    "old": rule_old,
+                    "new": rule_new,
+                    "left_text": before_text[max(0, start - window):start],
+                    "right_text": before_text[end:end + window],
+                    # 発言まるごとの入れ替えか。一部を取り出しただけのルールは「文全体」ではない
+                    "whole_sentence": bool(whole or named) and i1 == 0 and i2 == len(before_tokens),
+                })
         return replacements
+
+    @staticmethod
+    def _adjacent_match(actual: str, expected: str, from_end: bool) -> int:
+        """語に隣接する側から数えて、何文字連続で一致しているか。
+
+        from_end=True は左側の文脈 (末尾が語に隣接)、False は右側の文脈 (先頭が語に隣接)。
+        """
+        n = 0
+        limit = min(len(actual), len(expected))
+        while n < limit:
+            if from_end:
+                same = actual[len(actual) - 1 - n] == expected[len(expected) - 1 - n]
+            else:
+                same = actual[n] == expected[n]
+            if not same:
+                break
+            n += 1
+        return n
+
+    def _context_chars(self, tokens: list[str], idx: int, length: int, rep: dict) -> int:
+        """語の直前・直後の文字が、ルールを作った元の文とどれだけ一致するか (前後の合計文字数)"""
+        window = self.CONTEXT_WINDOW_CHARS
+        left = "".join(tokens[max(0, idx - window):idx])[-window:]
+        right = "".join(tokens[idx + length: idx + length + window])[:window]
+        return (
+            self._adjacent_match(left, rep.get("left_text", ""), from_end=True)
+            + self._adjacent_match(right, rep.get("right_text", ""), from_end=False)
+        )
 
     def _match_context_and_semantics(
         self, tokens: list[str], idx: int, rep: dict, natural: set[str] | None = None
     ) -> bool:
-        """単語の類似度だけでなく、『前後12トークンの広域文脈』が一致するかを検証する"""
+        """語が一致 (または類似) し、かつ周辺の文脈が十分一致しているかを判定する。
+
+        - 発言まるごとの入れ替えルール : 文全体が一致するときだけ
+        - 名前 (登録語)                : 完全一致なら常に置換
+        - 稀な語が完全一致              : 周辺が違っても置換 (話題の語を差し替える本来の使い方)
+        - ありふれた語が完全一致        : 語に隣接する文字が EXACT_MIN_CONTEXT_CHARS 以上一致
+        - 類似語 (あいまい一致)         : 語に隣接する文字が FUZZY_MIN_CONTEXT_CHARS 以上一致
+        """
         old_tokens = rep["old"]
         if idx + len(old_tokens) > len(tokens):
             return False
-            
-        WINDOW_SIZE = 12
-            
-        # 1. 対象の単語自体が一致、または類似しているかチェック
-        is_exact_match = (tokens[idx : idx + len(old_tokens)] == old_tokens)
+
+        is_exact_match = (tokens[idx: idx + len(old_tokens)] == old_tokens)
         if not is_exact_match:
             for offset, old_w in enumerate(old_tokens):
                 target_w = tokens[idx + offset]
@@ -1258,48 +1314,22 @@ class ContextualWordReplacer:
                     continue
                 return False
 
-        # 2. 【24トークン広域文脈判定】
-        # 実際の現在のトークン列から前後12トークンを切り出し（パディング付き）
-        actual_left = tokens[max(0, idx - WINDOW_SIZE):idx]
-        if idx - WINDOW_SIZE < 0:
-            actual_left = ["<BOS>"] * (WINDOW_SIZE - idx) + actual_left
-            
-        right_start = idx + len(old_tokens)
-        actual_right = tokens[right_start : min(len(tokens), right_start + WINDOW_SIZE)]
-        if right_start + WINDOW_SIZE > len(tokens):
-            actual_right = actual_right + ["<EOS>"] * (right_start + WINDOW_SIZE - len(tokens))
-            
-        # パディング (<BOS>/<EOS>) 同士の一致は「文脈が一致した」証拠にならないので数えない
-        pads = ("<BOS>", "<EOS>")
-        actual_has_context = any(tok not in pads for tok in actual_left + actual_right)
-        # 文全体が入れ替わった履歴から作ったルール (文脈が全部パディング) は、文全体にだけ適用する
-        # (でないと「った→ぃ」のようなルールが、あらゆる文の一部を壊す)
-        # ただし話者名・自分の名前 (登録語) は、どの文の中でも置換する
+        has_other_text = len(tokens) > len(old_tokens)
         is_name_rule = any(tok in self.protected_words for tok in old_tokens)
-        if rep.get("whole_sentence") and actual_has_context and not is_name_rule:
-            return False
 
-        left_matches = sum(1 for a, b in zip(actual_left, rep["left"]) if a == b and a not in pads)
-        right_matches = sum(1 for a, b in zip(actual_right, rep["right"]) if a == b and a not in pads)
-        context_matches = left_matches + right_matches
+        # 文全体が入れ替わった履歴から作ったルールは、文全体にだけ適用する
+        # (でないと「った→ぃ」のようなルールが、あらゆる文の一部を壊す)。話者名・自分の名前は例外
+        if rep.get("whole_sentence") and not is_name_rule:
+            return is_exact_match and not has_other_text
+        if is_name_rule and is_exact_match:
+            return True
 
-        # 完全一致でも、extra_words で語の途中から強制的に切り出したトークンは偶然の一致かもしれない
-        # (「まったく」の「った」など)。その場合は、周りの文脈も一部一致していることを求める。
-        # 話者名などの登録語は自然に1トークンになるので、この条件の対象にならない。
-        forced_split = (
-            is_exact_match
-            and natural is not None
-            and any(tok not in natural for tok in tokens[idx : idx + len(old_tokens)])
-        )
-        if forced_split and context_matches < self.FORCED_SPLIT_MIN_CONTEXT and self._is_common("".join(old_tokens)):
-            return False
-
-        # 通常の単語 (あいまい一致) の場合：
-        # 24トークン中、左右合わせて最低でも6トークン以上の文脈一致を求める（環境の安全性を担保）
-        if context_matches < 6 and not is_exact_match:
-            return False
-
-        return True
+        context = self._context_chars(tokens, idx, len(old_tokens), rep)
+        if is_exact_match:
+            if self._is_rare("".join(old_tokens)):
+                return True
+            return context >= self.EXACT_MIN_CONTEXT_CHARS
+        return context >= self.FUZZY_MIN_CONTEXT_CHARS
 
     def execute_replace(
         self,
@@ -1345,13 +1375,12 @@ class ContextualWordReplacer:
         # 単独のトークンとして切り出す (でないとルールと照合できない)
         targets = {rule["old"][0] for rule in all_rules if len(rule["old"]) == 1}
         tokens = tokenizer_func(text, drop_threshold=0.4, extra_words=targets)
-        natural = set(tokenizer_func(text, drop_threshold=0.4)) if targets else None  # 強制切り出し無しの自然な分割
         i = 0
         while i < len(tokens):
             replaced = False
             for rule in all_rules:
-                if self._match_context_and_semantics(tokens, i, rule, natural):
-                    logger.info(f"文脈置換適用: {tokens[i:i+len(rule['old'])]} -> {rule['new']} (文脈: {rule['left']}_{rule['right']})")
+                if self._match_context_and_semantics(tokens, i, rule):
+                    logger.info(f"文脈置換適用: {tokens[i:i+len(rule['old'])]} -> {rule['new']} (文脈: {rule['left_text']}_{rule['right_text']})")
                     # トークンリストを書き換え
                     tokens[i:i+len(rule['old'])] = rule['new']
                     i += len(rule['new'])
@@ -1681,6 +1710,9 @@ class Himawaria:
             return False
         if str(response[1]) == "!":
             return False
+        if idx + 2 < len(sentences):
+            if sentences[idx+2][1] == "!" and self._has_good_tag(idx+2):
+                return False
         return not self._is_duplicate(
             str(response_text),
             str(self.last_input_content or ""),
@@ -1756,48 +1788,114 @@ class Himawaria:
                     break
         return candidates
 
-    def _recent_user_utterances(self, x: str, u: str) -> list[str]:
-        """直近のユーザー発言 (新しい順、今回の入力は除く)"""
+    def _recent_lines(self, x: str, u: str, predicate, limit: int) -> list[str]:
+        """直近の会話ログから predicate を満たす発言を、新しい順に limit 件 (今回の入力は除く)"""
         log = self.latest_log
         prior = log[:-1] if log and log[-1] == [x, u] else log
-        limit = len(self.config.history_decay_weights)
 
-        history: list[str] = []
+        lines: list[str] = []
         for item in reversed(prior):
             if not isinstance(item, (list, tuple)) or len(item) < 2:
                 continue
             text = item[0]
-            if not isinstance(text, str) or not text.strip() or not _is_user_entry(item):
+            if not isinstance(text, str) or not text.strip() or not predicate(item):
                 continue
-            history.append(text)
-            if len(history) >= limit:
+            lines.append(text)
+            if len(lines) >= limit:
                 break
-        return history
+        return lines
 
-    def _context_score(self, idx: int) -> float:
+    def _recent_user_utterances(self, x: str, u: str) -> list[str]:
+        """直近のユーザー発言 (新しい順、今回の入力は除く)"""
+        return self._recent_lines(x, u, _is_user_entry, len(self.config.history_decay_weights))
+
+    def _recent_bot_utterances(self, x: str, u: str) -> list[str]:
+        """直近のボット自身の発言 (新しい順)"""
+        return self._recent_lines(x, u, _is_bot_entry, len(self.config.bot_history_weights))
+
+    def _embed_many(self, texts: list[str]):
+        """発言たちの意味ベクトル (件数, dim)。意味空間が使えない・発言が無いときは None"""
+        if not texts or not self.semantic_learner.ready:
+            return None
+        return self.semantic_learner.embed_texts(texts)
+
+    def _conversation_vector(self, x: str, u: str) -> dict[str, float]:
+        """直近の会話 (ユーザー・ボット両方、今回の入力は除く) をまとめた TF-IDF ベクトル"""
+        lines = self._recent_lines(
+            x, u, lambda item: _is_trainable(item[0], item[1]), self.config.context_lines
+        )
         tokens: list[str] = []
-        sentences = self.memory["sentence"]
-        for j in range(max(0, idx - 4), idx):
-            if _is_user_entry(sentences[j]):
-                tokens.extend(tokenize_ngrams(_entry_text(sentences[j])))
-        return self.index.cosine(self.index.query_vector(tokens), idx)
+        for text in lines:
+            tokens.extend(tokenize_ngrams(text))
+        return self.index.query_vector(tokens)
 
-    def _history_score(self, idx: int, history_vectors: list[dict[str, float]]) -> float:
-        """候補の直前のユーザー発言と、実際の直近会話の近さ (古いほど減衰)"""
-        if not history_vectors:
+    def _context_score(self, idx: int, conversation_vector: dict[str, float]) -> float:
+        """いまの会話の流れと、候補の直前の会話 (発言者を問わず直近の数行) の近さ"""
+        if not conversation_vector:
+            return 0.0
+        sentences = self.memory["sentence"]
+        tokens: list[str] = []
+        collected = 0
+        pos = idx - 1
+        floor = max(0, idx - self.config.history_lookback)
+        while pos >= floor and collected < self.config.context_lines:
+            entry = sentences[pos]
+            if len(entry) >= 2 and _is_trainable(entry[0], entry[1]):
+                tokens.extend(tokenize_ngrams(_entry_text(entry)))
+                collected += 1
+            pos -= 1
+        return _sparse_dot(conversation_vector, self.index.query_vector(tokens))
+
+    def _turn_score(
+        self,
+        idx: int,
+        predicate,
+        lexical_vectors: list[dict[str, float]],
+        semantic_vectors,
+        weights: tuple[float, ...],
+    ) -> float:
+        """候補の直前の発言たち (predicate に合うものだけ、新しい順) と、実際の直近の発言たちの近さ。
+
+        k 番目に新しい同士を比べ、古いほど weights[k] で減衰させる。
+        近さは文字の近さ (TF-IDF) に、意味の近さ (密ベクトル) を history_semantic_ratio 倍して足す。
+        意味の近さは候補間の相対ではなく、semantic_score_floor を下限とした絶対尺度で測る。
+        """
+        if not lexical_vectors:
             return 0.0
         cfg = self.config
         sentences = self.memory["sentence"]
+        matrix = self.dense.matrix if semantic_vectors is not None else None
+        floor = min(max(cfg.semantic_score_floor, 0.0), 0.99)
         score = 0.0
         k = 0
         pos = idx - 1
-        floor = max(0, idx - cfg.history_lookback)
-        while pos >= floor and k < len(history_vectors):
-            if _is_user_entry(sentences[pos]):
-                score += self.index.cosine(history_vectors[k], pos) * cfg.history_decay_weights[k]
+        lowest = max(0, idx - cfg.history_lookback)
+        while pos >= lowest and k < len(lexical_vectors):
+            entry = sentences[pos]
+            if predicate(entry):
+                near = self.index.cosine(lexical_vectors[k], pos)
+                if matrix is not None and pos < self.dense.size and cfg.history_semantic_ratio:
+                    sim = float(matrix[pos] @ semantic_vectors[k])
+                    near += cfg.history_semantic_ratio * max(0.0, (sim - floor) / (1.0 - floor))
+                score += near * weights[k]
                 k += 1
             pos -= 1
         return score
+
+    def _history_score(self, idx: int, history_vectors, history_semantic=None) -> float:
+        """候補の直前のユーザー発言と、実際の直近のユーザー発言の近さ (古いほど減衰)"""
+        return self._turn_score(
+            idx, _is_user_entry, history_vectors, history_semantic, self.config.history_decay_weights
+        )
+
+    def _bot_history_score(self, idx: int, bot_vectors, bot_semantic=None) -> float:
+        """候補の直前のボット発言と、実際に直前にボットが言ったことの近さ (古いほど減衰)
+
+        同じ入力でも、ボットが何と言った後なのかで、ふさわしい返信は変わる。
+        """
+        return self._turn_score(
+            idx, _is_bot_entry, bot_vectors, bot_semantic, self.config.bot_history_weights
+        )
 
     def _score_candidates(
         self, candidates: list[tuple[float, int]], x: str, u: str, query_semantic=None
@@ -1805,11 +1903,18 @@ class Himawaria:
         cfg = self.config
 
         history_vectors: list[dict[str, float]] = []
+        history_semantic = None
         if cfg.history_score_weight:
-            history_vectors = [
-                self.index.query_vector(tokenize_ngrams(text))
-                for text in self._recent_user_utterances(x, u)
-            ]
+            texts = self._recent_user_utterances(x, u)
+            history_vectors = [self.index.query_vector(tokenize_ngrams(text)) for text in texts]
+            history_semantic = self._embed_many(texts)
+        bot_vectors: list[dict[str, float]] = []
+        bot_semantic = None
+        if cfg.bot_history_score_weight:
+            texts = self._recent_bot_utterances(x, u)
+            bot_vectors = [self.index.query_vector(tokenize_ngrams(text)) for text in texts]
+            bot_semantic = self._embed_many(texts)
+        conversation_vector = self._conversation_vector(x, u) if cfg.context_score_weight else {}
         style_vector: dict[str, float] = {}
         if cfg.chara_style_weight and self.chara_style:
             style_vector = self.index.query_vector(tokenize_ngrams(self.chara_style))
@@ -1826,8 +1931,9 @@ class Himawaria:
                 idx=idx,
                 text=text_score,
                 good=self._has_good_tag(idx),
-                context=self._context_score(idx) if cfg.context_score_weight else 0.0,
-                history=self._history_score(idx, history_vectors),
+                context=self._context_score(idx, conversation_vector) if cfg.context_score_weight else 0.0,
+                history=self._history_score(idx, history_vectors, history_semantic),
+                bot=self._bot_history_score(idx, bot_vectors, bot_semantic) if bot_vectors else 0.0,
                 style=self.index.cosine(style_vector, idx + 1) if style_vector else 0.0,
                 semantic=semantics[n],
             )
@@ -1837,6 +1943,7 @@ class Himawaria:
         text_norm = _normalize_scores([it.text for it in items])
         context_norm = _normalize_scores([it.context for it in items])
         history_norm = _normalize_scores([it.history for it in items])
+        bot_norm = _normalize_scores([it.bot for it in items])
         style_norm = _normalize_scores([it.style for it in items])
 
         for i, it in enumerate(items):
@@ -1844,6 +1951,7 @@ class Himawaria:
                 cfg.text_score_weight * text_norm[i]
                 + cfg.context_score_weight * context_norm[i]
                 + cfg.history_score_weight * history_norm[i]
+                + cfg.bot_history_score_weight * bot_norm[i]
                 + (cfg.good_tag_bonus if it.good else 0.0)
                 + cfg.chara_style_weight * style_norm[i]
                 # 意味は候補間の相対 (min-max) ではなく絶対尺度で採点する。全員が意味的に遠ければ加点も0のまま
@@ -1900,9 +2008,9 @@ class Himawaria:
 
         source, response = sentences[best.idx], sentences[best.idx + 1]
         logger.info(
-            "類似: %s, idx: %d, TF-IDF: %.4f, context: %.4f, history: %.4f, "
+            "類似: %s, idx: %d, TF-IDF: %.4f, context: %.4f, history: %.4f, bot: %.4f, "
             "style: %.4f, semantic: %.4f, final: %.3f%s, force=%s",
-            source[0], best.idx, best.text, best.context, best.history, best.style,
+            source[0], best.idx, best.text, best.context, best.history, best.bot, best.style,
             best.semantic, best.final, " [★good優遇]" if best.good else "", force,
         )
         logger.info("返信: %s, idx: %d", response[0], best.idx + 1)
