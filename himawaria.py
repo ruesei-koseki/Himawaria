@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import difflib
 import heapq
+import hashlib
 import json
 import logging
 import math
@@ -158,6 +159,28 @@ def _normalize_vector(vector: dict[str, float]) -> dict[str, float]:
     return {k: v / norm for k, v in vector.items()} if norm else {}
 
 
+
+_SHORT_ACT_PATTERNS = {
+    "ACK": re.compile(r"^(うん|ううん|はい|ええ|へえ|へぇ|なるほど|そうなんだ|そっか|そうか|ふーん|ほう)[。！!？?…]*$"),
+    "AGREE": re.compile(r"^(そうだね|その通り|確かに|同意|わかる|分かる|いいね|賛成)[。！!？?…]*$"),
+    "ACCEPT": re.compile(r"^(まあいい|まぁいい|いいよ|大丈夫|構わない|かまわない|それでいい|了解|りょうかい|おっけー|オッケー)[。！!？?…]*$"),
+    "HESITATE": re.compile(r"^(えっと|うーん|うーむ|んー|いや|でも|なんか|たぶん|多分)[。！!？?…]*$"),
+    "REJECT": re.compile(r"^(いや|嫌だ|いやだ|違う|ちがう|無理|だめ|ダメ|結構です)[。！!？?…]*$"),
+}
+
+def _dialogue_act(text: str) -> str:
+    """短い相づち・応答語の大まかな会話行為。分類不能は OTHER。"""
+    normalized = unicodedata.normalize("NFKC", str(text or "")).strip()
+    normalized = re.sub(r"\s+", "", normalized)
+    for act, pattern in _SHORT_ACT_PATTERNS.items():
+        if pattern.fullmatch(normalized):
+            return act
+    return "OTHER"
+
+def _is_short_utterance(text: str) -> bool:
+    normalized = re.sub(r"\s+", "", str(text or ""))
+    return 0 < len(normalized) <= 6
+
 def _normalize_scores(values: list[float]) -> list[float]:
     """min-max正規化。全て同値なら全部0。"""
     if not values:
@@ -187,7 +210,9 @@ def _is_trainable(text, speaker) -> bool:
 
 def _is_system_or_marker(entry) -> bool:
     text, speaker = entry[0], str(entry[1])
-    return "!system" in speaker or text in SYSTEM_MARKERS or speaker == "!"
+    # "!" は BOT_OUTPUT_SPEAKERS に含まれる正規のボット話者。
+    # システム行は !system と明示された話者、またはフィードバックマーカーで判定する。
+    return "!system" in speaker or text in SYSTEM_MARKERS
 
 
 def _is_bot_entry(entry) -> bool:
@@ -440,10 +465,12 @@ class SemanticSpace:
     5. 後処理   : 平均と上位主成分を除去 (どの語にも似てしまう成分を消す) → 単位長
     6. サブワード: 文字2-3gramごとの「平均ベクトル」を作り、未知語 (誤字・新語・活用違い) も
                   含まれる文字列から近似ベクトルを合成する (fastText的な補完)
-    7. 文ベクトル: SIF重み付き平均 → 全発言に共通する第1主成分を除去 → 単位長
+    7. 文ベクトル: SIF平均 + 前半/後半/符号付き位置チャネル → 共通主成分を除去 → 単位長
     """
 
     _CHUNK = 20_000  # 文ベクトル化を一度に処理する発言数 (メモリ節約)
+    _ORDER_DIM = 256  # 語順bigramの特徴ハッシュ次元
+    _ORDER_WEIGHT = 0.85
 
     def __init__(
         self,
@@ -452,7 +479,7 @@ class SemanticSpace:
         min_count: int = 2,
         cds: float = 0.75,
         shift: float = 1.0,
-        turn_weight: float = 0.1,
+        turn_weight: float = 0.0,
         max_repeat: int = 2,
         max_vocab: int = 30_000,
         cohesion_threshold: float = 0.4,
@@ -539,16 +566,23 @@ class SemanticSpace:
         started = time.perf_counter()
 
         texts: list[str] = []
+        sequence_texts: list[str | None] = []
         repeats: Counter = Counter()
         for entry in sentence_pairs:
             if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                sequence_texts.append(None)
                 continue
             text, speaker = entry[0], entry[1]
             if not _is_trainable(text, speaker):
+                # 学習対象外の行も境界として残し、前後の発言を誤って隣接扱いしない。
+                sequence_texts.append(None)
                 continue
             repeats[text] += 1
             if repeats[text] <= self.max_repeat:
                 texts.append(text)
+                sequence_texts.append(text)
+            else:
+                sequence_texts.append(None)
         if len(texts) < 3:
             return
 
@@ -556,7 +590,7 @@ class SemanticSpace:
         tokenizer.train(texts)
         tokenizer.register_words(forced_words)
         self.tokenizer = tokenizer
-        sequences = [self._tokens(text) for text in texts]
+        sequences = [self._tokens(text) if text is not None else [] for text in sequence_texts]
 
         word_counts: Counter = Counter()
         doc_freq: Counter = Counter()
@@ -610,7 +644,7 @@ class SemanticSpace:
         self.embeddings = emb.astype(np.float32)
         self.counts = counts
         self.doc_freq = np.array([doc_freq[w] for w in words], dtype=np.float64)
-        self.doc_total = len(sequences)
+        self.doc_total = len(texts)
         self._lengths = np.array([len(w) for w in words])
         probs = counts / counts.sum()
         self._weights = self.sif_a / (self.sif_a + probs)
@@ -624,12 +658,14 @@ class SemanticSpace:
         )
 
     def _count_cooccurrence(self, sequences: list[list[str]], vocab: dict[str, int]) -> Counter:
-        """共起: 同じ発言内 (距離で重み付け) と、直前の発言との間 (弱く)"""
+        """方向付き共起。語順と隣接発言の向きを保ち、空発言をまたいで結合しない。"""
         cooc: Counter = Counter()
         prev: list[int] = []
         for seq in sequences:
             ids = [vocab[t] for t in seq if t in vocab]
             if not ids:
+                # 空発言・語彙外だけの発言は会話の境界として扱う。
+                prev = []
                 continue
             n = len(ids)
             for a in range(n):
@@ -637,15 +673,14 @@ class SemanticSpace:
                     if ids[a] == ids[b]:
                         continue
                     weight = 1.0 / (b - a)
+                    # 前から後ろへの共起だけを記録する。逆向きは別の観測で学習される。
                     cooc[(ids[a], ids[b])] += weight
-                    cooc[(ids[b], ids[a])] += weight
             current = list(dict.fromkeys(ids))[:10]
             if prev and self.turn_weight:
                 for p in prev:
                     for c in current:
                         if p != c:
                             cooc[(p, c)] += self.turn_weight
-                            cooc[(c, p)] += self.turn_weight
             prev = current
         return cooc
 
@@ -816,44 +851,66 @@ class SemanticSpace:
     # 文
     # ------------------------------------------------------------------
     def _encode(self, token_lists: list[list[str]], remove_pc: bool = True):
-        """語リストの束を文ベクトル (行ごとに単位長、語が無い行は零) にする。
-
-        語ベクトルのSIF重み付き和。未知語はサブワード補完のベクトルを oov_weight 倍して足す。
-        """
+        """SIF文ベクトル。話題に加え、前半/後半と相対位置の粗い語順情報を保持する。"""
         n, dim, size = len(token_lists), self.embeddings.shape[1], len(self.words)
-        out = np.zeros((n, dim), dtype=np.float32)
+        # 全文・前半・後半・符号付き位置 + 順序bigramハッシュ。
+        out = np.zeros((n, dim * 4 + self._ORDER_DIM), dtype=np.float32)
         rows: list[int] = []
         cols: list[int] = []
         vals: list[float] = []
         oov_scale = self.oov_weight * self._oov_sif
         for r, tokens in enumerate(token_lists):
-            for token in tokens:
+            midpoint = max(1, (len(tokens) + 1) // 2)
+            denom = max(1, len(tokens) - 1)
+            for pos, token in enumerate(tokens):
                 i = self.vocab.get(token)
                 if i is not None:
-                    rows.append(r)
-                    cols.append(i)
-                    vals.append(self._weights[i])
+                    vec = self.embeddings[i] * self._weights[i]
                 elif oov_scale > 0:
-                    vec = self._backoff_vector(token)
-                    if vec is not None:
-                        out[r] += oov_scale * vec
-        if rows:
-            weights = coo_matrix((vals, (rows, cols)), shape=(n, size)).tocsr()
-            out += np.asarray(weights @ self.embeddings, dtype=np.float32)
+                    backoff = self._backoff_vector(token)
+                    if backoff is None:
+                        continue
+                    vec = backoff * oov_scale
+                else:
+                    continue
+                out[r, :dim] += vec
+                if pos < midpoint:
+                    out[r, dim:2 * dim] += vec
+                else:
+                    out[r, 2 * dim:3 * dim] += vec
+                relative = (2.0 * pos / denom) - 1.0 if len(tokens) > 1 else 0.0
+                out[r, 3 * dim:4 * dim] += vec * relative
 
-        def unit(mat):
-            norms = np.linalg.norm(mat, axis=1, keepdims=True)
-            return np.where(norms > 1e-6, mat / np.maximum(norms, 1e-6), 0.0).astype(np.float32)
+            # 学習済み語ベクトルが似通っていても、隣接語の順序差を直接残す。
+            order_start = 4 * dim
+            for left, right in zip(tokens, tokens[1:]):
+                payload = (left + "\0" + right).encode("utf-8", errors="ignore")
+                digest = hashlib.blake2b(payload, digest_size=8).digest()
+                code = int.from_bytes(digest, "little", signed=False)
+                bucket = code % self._ORDER_DIM
+                sign = 1.0 if (code >> 63) == 0 else -1.0
+                out[r, order_start + bucket] += sign
 
-        out = unit(out)
+        # 補助チャネルを弱め、bigramは行ごとに正規化して長文の過剰加点を防ぐ。
+        out[:, dim:2 * dim] *= 0.60
+        out[:, 2 * dim:3 * dim] *= 0.60
+        out[:, 3 * dim:4 * dim] *= 0.45
+        order = out[:, 4 * dim:]
+        order_norm = np.linalg.norm(order, axis=1, keepdims=True)
+        order[:] = np.where(order_norm > 1e-6, order / np.maximum(order_norm, 1e-6), 0.0)
+        order *= self._ORDER_WEIGHT
+        norms = np.linalg.norm(out, axis=1, keepdims=True)
+        out = np.where(norms > 1e-6, out / np.maximum(norms, 1e-6), 0.0).astype(np.float32)
         if remove_pc and self._sent_pc is not None:
-            out = unit(out - np.outer(out @ self._sent_pc, self._sent_pc))
+            out = out - np.outer(out @ self._sent_pc, self._sent_pc)
+            norms = np.linalg.norm(out, axis=1, keepdims=True)
+            out = np.where(norms > 1e-6, out / np.maximum(norms, 1e-6), 0.0).astype(np.float32)
         return out
 
     def _fit_sentence_component(self, sequences: list[list[str]]) -> None:
         """全発言の文ベクトルに共通する第1主成分を求める (話題に関係なく似てしまう成分)"""
         self._sent_pc = None
-        dim = self.embeddings.shape[1]
+        dim = self.embeddings.shape[1] * 4 + self._ORDER_DIM
         cov = np.zeros((dim, dim))
         used = 0
         for start in range(0, len(sequences), self._CHUNK):
@@ -876,7 +933,7 @@ class SemanticSpace:
             token_lists = [self._tokens(t) if self._usable_text(t) else [] for t in batch]
             parts.append(self._encode(token_lists))
         if not parts:
-            return np.zeros((0, self.embeddings.shape[1]), dtype=np.float32)
+            return np.zeros((0, self.embeddings.shape[1] * 4 + self._ORDER_DIM), dtype=np.float32)
         return parts[0] if len(parts) == 1 else np.vstack(parts)
 
     def embed_text(self, text: str):
@@ -1702,13 +1759,17 @@ class Himawaria:
             return False
         source, response = sentences[idx], sentences[idx + 1]
         response_text = response[0]
+        # 自分自身の過去の発言は、検索の起点 (ベース発言) にしない。
+        # 「!」「!output」は _is_bot_entry が自分の発言として判定する。
+        if _is_bot_entry(source):
+            return False
         if _is_system_or_marker(response):
             return False
         if response_text is None or not str(response_text).strip():
             return False
-        if str(response[1]) == str(source[1]):
+        if not _is_trainable(response_text, response[1]):
             return False
-        if str(response[1]) == "!":
+        if str(response[1]) == str(source[1]):
             return False
         if idx + 2 < len(sentences):
             if sentences[idx+2][1] == "!" and self._has_good_tag(idx+2):
@@ -1721,7 +1782,7 @@ class Himawaria:
         )
 
     def _collect_candidates(
-        self, query_tokens: list[str], query_semantic=None
+        self, query_tokens: list[str], query_semantic=None, query_text: str = ""
     ) -> list[tuple[float, int]]:
         """(TF-IDFスコア, idx) の候補を返す。文字の一致 (TF-IDF) と意味の近さ (密ベクトル) の2経路。
 
@@ -1740,9 +1801,18 @@ class Himawaria:
             seen = {idx for _, idx in candidates}
             query_vector = self.index.query_vector(query_tokens)
             added = 0
-            for _sim, idx in self.dense.search(query_semantic, cfg.dense_candidates * 4, cfg.dense_min_sim):
+            short_query = _is_short_utterance(query_text)
+            query_act = _dialogue_act(query_text) if short_query else "OTHER"
+            # 短い相づちは意味ベクトルが巨大な汎用クラスタに吸い込まれやすい。
+            # semantic-only 経路では高い閾値を要求し、会話行為も一致させる。
+            dense_threshold = max(cfg.dense_min_sim, 0.78) if short_query else cfg.dense_min_sim
+            for _sim, idx in self.dense.search(query_semantic, cfg.dense_candidates * 8, dense_threshold):
                 if idx in seen or not self._is_valid_pair(idx):
                     continue
+                if short_query:
+                    candidate_act = _dialogue_act(_entry_text(self.memory["sentence"][idx]))
+                    if query_act == "OTHER" or candidate_act != query_act:
+                        continue
                 text_score = self.index.cosine(query_vector, idx)
                 if self._has_good_tag(idx):
                     text_score *= cfg.good_tag_multiplier  # 文字一致の候補と同じ扱い
@@ -1819,32 +1889,60 @@ class Himawaria:
             return None
         return self.semantic_learner.embed_texts(texts)
 
-    def _conversation_vector(self, x: str, u: str) -> dict[str, float]:
-        """直近の会話 (ユーザー・ボット両方、今回の入力は除く) をまとめた TF-IDF ベクトル"""
-        lines = self._recent_lines(
-            x, u, lambda item: _is_trainable(item[0], item[1]), self.config.context_lines
-        )
-        tokens: list[str] = []
-        for text in lines:
-            tokens.extend(tokenize_ngrams(text))
-        return self.index.query_vector(tokens)
+    @staticmethod
+    def _context_role(entry) -> str:
+        if _is_bot_entry(entry):
+            return "bot"
+        if _is_user_entry(entry):
+            return "user"
+        return "other"
 
-    def _context_score(self, idx: int, conversation_vector: dict[str, float]) -> float:
-        """いまの会話の流れと、候補の直前の会話 (発言者を問わず直近の数行) の近さ"""
+    def _conversation_vector(self, x: str, u: str) -> list[tuple[str, dict[str, float]]]:
+        """直近会話を発言単位・話者役割付きで保持 (新しい順、今回の入力は除く)。"""
+        log = self.latest_log
+        prior = log[:-1] if log and log[-1] == [x, u] else log
+        result: list[tuple[str, dict[str, float]]] = []
+        for item in reversed(prior):
+            if not isinstance(item, (list, tuple)) or len(item) < 2:
+                continue
+            if not _is_trainable(item[0], item[1]):
+                continue
+            role = self._context_role(item)
+            vector = self.index.query_vector(tokenize_ngrams(_entry_text(item)))
+            if vector:
+                result.append((role, vector))
+            if len(result) >= self.config.context_lines:
+                break
+        return result
+
+    def _context_score(self, idx: int, conversation_vector: list[tuple[str, dict[str, float]]]) -> float:
+        """直近会話と候補直前の会話を、発言順・話者役割を対応させて比較する。"""
         if not conversation_vector:
             return 0.0
         sentences = self.memory["sentence"]
-        tokens: list[str] = []
-        collected = 0
+        historical: list[tuple[str, dict[str, float]]] = []
         pos = idx - 1
         floor = max(0, idx - self.config.history_lookback)
-        while pos >= floor and collected < self.config.context_lines:
+        while pos >= floor and len(historical) < self.config.context_lines:
             entry = sentences[pos]
             if len(entry) >= 2 and _is_trainable(entry[0], entry[1]):
-                tokens.extend(tokenize_ngrams(_entry_text(entry)))
-                collected += 1
+                vector = self.index.query_vector(tokenize_ngrams(_entry_text(entry)))
+                if vector:
+                    historical.append((self._context_role(entry), vector))
             pos -= 1
-        return _sparse_dot(conversation_vector, self.index.query_vector(tokens))
+
+        # 同じ新しさ同士を比較。役割が異なる組は加点しない。
+        weights = (1.0, 0.65, 0.40, 0.25)
+        total = 0.0
+        for k, (role, current_vector) in enumerate(conversation_vector):
+            if k >= len(historical):
+                break
+            old_role, old_vector = historical[k]
+            if role == old_role:
+                total += weights[min(k, len(weights) - 1)] * max(
+                    0.0, _sparse_dot(current_vector, old_vector)
+                )
+        return total
 
     def _turn_score(
         self,
@@ -1955,7 +2053,9 @@ class Himawaria:
                 + (cfg.good_tag_bonus if it.good else 0.0)
                 + cfg.chara_style_weight * style_norm[i]
                 # 意味は候補間の相対 (min-max) ではなく絶対尺度で採点する。全員が意味的に遠ければ加点も0のまま
-                + cfg.semantic_score_weight * max(0.0, (it.semantic - floor) / (1.0 - floor))
+                + cfg.semantic_score_weight
+                * (0.20 if _is_short_utterance(x) else 1.0)
+                * max(0.0, (it.semantic - floor) / (1.0 - floor))
             )
         return items
 
@@ -1997,7 +2097,7 @@ class Himawaria:
         query_semantic = None
         if self.config.semantic_score_weight or self.config.dense_candidates:
             query_semantic = self.semantic_learner.embed_text(x)
-        candidates = self._collect_candidates(query_tokens, query_semantic)
+        candidates = self._collect_candidates(query_tokens, query_semantic, x)
         if not candidates:
             logger.info("検索候補なし: TF-IDF・意味のどちらでも候補がありません (force=%s)", force)
             return None
