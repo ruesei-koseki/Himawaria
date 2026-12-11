@@ -93,6 +93,8 @@ REPLACE_CHAR_SIMILARITY = 0.85
 REPLACE_SEMANTIC_SIMILARITY = 0.75
 DUPLICATE_SIMILARITY = 0.85
 
+PLACEHOLDERS = frozenset({"[ME]", "[YOU]"})  # 最後に別処理で置換する語。単語置換の対象にしない
+
 _REPEAT_RE = re.compile(r"(.)\1{2,}")
 _DIGIT_SPLIT_RE = re.compile(r"(\d+)")
 
@@ -1404,16 +1406,24 @@ class ContextualWordReplacer:
         その人自身の発言 (base_speaker) にだけ適用する。これは「自分の発言の中の自分の名前」を
         直すためのルールなので、別の人の発言の中でその名前が出てきても (呼びかけ・他人の話) 自分の名前には直さない。
         base_speaker が None なら制限しない。
+
+        [ME] / [YOU] などのプレースホルダーは最後に別処理で置換するので、ここでは絶対に触らない。
         """
         # すべての置換履歴からトークンベースのルールを構築
         all_rules = []
         for after, before in zip(after_list, before_list):
             if not after or not before:
                 continue
-            b_tokens = tokenizer_func(before, drop_threshold=0.4)
-            a_tokens = tokenizer_func(after, drop_threshold=0.4)
+            b_tokens = tokenizer_func(before, drop_threshold=0.4, extra_words=PLACEHOLDERS)
+            a_tokens = tokenizer_func(after, drop_threshold=0.4, extra_words=PLACEHOLDERS)
             all_rules.extend(self.extract_token_replacements(b_tokens, a_tokens))
-            
+
+        # プレースホルダーを置換元・置換先に含むルールは捨てる
+        all_rules = [
+            r for r in all_rules
+            if not any(p in "".join(r["old"]) or p in "".join(r["new"]) for p in PLACEHOLDERS)
+        ]
+
         if base_speaker is not None:
             mine = set(self_names)
             all_rules = [
@@ -1427,15 +1437,22 @@ class ContextualWordReplacer:
 
         # 最新の履歴を優先
         all_rules.reverse()
-        
+
         # 入力文をトークナイズ。置換したい語は、助詞などとくっついていても
-        # 単独のトークンとして切り出す (でないとルールと照合できない)
-        targets = {rule["old"][0] for rule in all_rules if len(rule["old"]) == 1}
+        # 単独のトークンとして切り出す (でないとルールと照合できない)。
+        # プレースホルダーも必ず単独の1トークンにする
+        targets = {rule["old"][0] for rule in all_rules if len(rule["old"]) == 1} | PLACEHOLDERS
         tokens = tokenizer_func(text, drop_threshold=0.4, extra_words=targets)
         i = 0
         while i < len(tokens):
+            if tokens[i] in PLACEHOLDERS:  # 絶対に触らない
+                i += 1
+                continue
             replaced = False
             for rule in all_rules:
+                span = tokens[i:i + len(rule["old"])]
+                if any(t in PLACEHOLDERS for t in span):  # ルールがプレースホルダーをまたぐ場合も除外
+                    continue
                 if self._match_context_and_semantics(tokens, i, rule):
                     logger.info(f"文脈置換適用: {tokens[i:i+len(rule['old'])]} -> {rule['new']} (文脈: {rule['left_text']}_{rule['right_text']})")
                     # トークンリストを書き換え
@@ -1445,7 +1462,7 @@ class ContextualWordReplacer:
                     break
             if not replaced:
                 i += 1
-                
+
         return "".join(tokens)
 
 # ---------------------------------------------------------------------------
@@ -2289,6 +2306,8 @@ class Himawaria:
             base_text, self.word_replacer_memory_after, self.word_replacer_memory_before, self.tokenizer.tokenize,
             self_names=self.my_names, base_speaker=self._person_name(base_user) or "",
         )
+        result = result.replace("[YOU]", self.last_user)
+        result = result.replace("[ME]", self.settings["myname"])
         self._remember_name_echo(result, base_text)
         self._remember_self_name(base_user)
         self._truncate_replacer_memory()
