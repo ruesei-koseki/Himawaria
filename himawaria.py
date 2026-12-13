@@ -103,7 +103,7 @@ _DIGIT_SPLIT_RE = re.compile(r"(\d+)")
 class SearchConfig:
     """検索・スコアリングの調整値。"""
 
-    min_tfidf_candidate_score: float = 0.01
+    min_tfidf_candidate_score: float = 0.03
     good_tag_multiplier: float = 1.15
     text_score_weight: float = 0.62
     context_score_weight: float = 0.0  # 直近の会話全体 (ユーザー+ボット) と候補の直前の会話の近さ。0なら計算自体をスキップ (評価では改善が見えなかったので既定は無効)
@@ -120,11 +120,20 @@ class SearchConfig:
     context_lines: int = 4  # 文脈スコアで見る直近の会話の行数 (ユーザー・ボット両方)
     min_query_matches: int = 2
     min_coverage: float = 0.20  # 異なるトークンが4個以上のときだけ適用
-    min_text_score: float = 0.01
+    min_text_score: float = 0.05  # 返信の根拠にする文字一致 (正規化前の生コサイン) の下限。0.01だと「bot、」だけの一致でも通っていた
+    # ありふれたトークン (呼びかけ「bot、」や「って」など) の扱い。記憶の stop_df_ratio を超えて出現するトークンは
+    # 重みを stop_token_weight 倍に落とし、「一致した」数にも数えない。IDFの下限が1.0なので、これが無いと
+    # 全発言に出るトークンでも、内容語1個分の1/7程度の重みで一致に加算され続ける。
+    stop_df_ratio: float = 0.05
+    stop_token_weight: float = 0.1
+    stop_min_docs: int = 200  # 記憶がこれより少ないうちは頻度が当てにならないので、ありふれているとは判断しない
     max_scored_candidates: int = 300  # TF-IDF上位だけを詳細採点する (0以下で無制限)
     semantic_score_weight: float = 0.25  # 入力と候補の「意味の近さ」(文ベクトルのコサイン) の重み。0で無効
     dense_candidates: int = 50  # 意味ベクトルの近さだけで拾う候補の上限。0で無効
-    dense_min_sim: float = 0.55  # 意味検索で候補に入れる最低コサイン。返信してよいかの意味側の合格ラインも兼ねる
+    dense_min_sim: float = 0.55  # 意味検索で候補に入れる最低コサイン (旧: 意味側の合格ラインも兼ねていた)
+    # 文字の裏付けが無い (文字一致が min_text_score 以下の) 候補を、意味の近さだけで返信に使うときの最低コサイン。
+    # 0.55だと「bot、」のような共通の呼びかけだけで超えてしまう (実際に 0.556 で誤爆した)。
+    dense_only_min_sim: float = 0.70
     semantic_score_floor: float = 0.3  # 意味スコアの下限。これ以下のコサインは加点0、1.0で満点 (候補間の相対ではなく絶対尺度)
 
 
@@ -1032,8 +1041,17 @@ class TfidfIndex:
     先頭削除や途中挿入が起きたときは invalidate() で全再構築を予約する。
     """
 
-    def __init__(self, rebuild_interval: int = 500):
+    def __init__(
+        self,
+        rebuild_interval: int = 500,
+        stop_df_ratio: float = 0.05,
+        stop_token_weight: float = 0.1,
+        stop_min_docs: int = 200,
+    ):
         self.rebuild_interval = rebuild_interval
+        self.stop_df_ratio = stop_df_ratio
+        self.stop_token_weight = stop_token_weight
+        self.stop_min_docs = stop_min_docs
         self.doc_count = 0
         self.df: Counter = Counter()
         self.postings: dict[str, list[int]] = {}
@@ -1047,6 +1065,18 @@ class TfidfIndex:
     def _idf(self, doc_freq: int) -> float:
         return math.log((self.doc_count + 1) / (doc_freq + 1)) + 1.0
 
+    def is_stop(self, token: str) -> bool:
+        """記憶の中でありふれすぎていて、内容を表さないトークンか (呼びかけ・機能語の2文字など)。"""
+        if self.doc_count < self.stop_min_docs or self.stop_df_ratio <= 0:
+            return False
+        return self.df.get(token, 0) / self.doc_count > self.stop_df_ratio
+
+    def content_tokens(self, tokens: Iterable[str]) -> list[str]:
+        """ありふれたトークンを除いたもの。全部が除かれる入力 (「うん」など) は、そのまま全部を返す。"""
+        tokens = list(tokens)
+        content = [t for t in tokens if not self.is_stop(t)]
+        return content or tokens
+
     def _vectorize(self, tokens: list[str], idf_cache: dict[str, float] | None = None) -> dict[str, float]:
         vector: dict[str, float] = {}
         for token, count in Counter(tokens).items():
@@ -1054,7 +1084,10 @@ class TfidfIndex:
             if not doc_freq:
                 continue  # 索引に存在しないトークンは無視
             idf = idf_cache[token] if idf_cache is not None else self._idf(doc_freq)
-            vector[token] = count * idf
+            weight = count * idf
+            if self.is_stop(token):
+                weight *= self.stop_token_weight  # 0にはしない: 「うん」のような全部がありふれた発言同士は、今まで通り一致できる
+            vector[token] = weight
         return _normalize_vector(vector)
 
     def rebuild(self, entries: Sequence):
@@ -1520,7 +1553,11 @@ class Himawaria:
 
         self.tokenizer = NgramTokenizer()
         self.semantic_learner = SemanticSpace()  # 名前は互換のため据え置き
-        self.index = TfidfIndex()
+        self.index = TfidfIndex(
+            stop_df_ratio=self.config.stop_df_ratio,
+            stop_token_weight=self.config.stop_token_weight,
+            stop_min_docs=self.config.stop_min_docs,
+        )
         self.dense = DenseIndex()
         self.contextual_word_replacer = ContextualWordReplacer(
             semantic_learner=self.semantic_learner,
@@ -1822,7 +1859,7 @@ class Himawaria:
             query_act = _dialogue_act(query_text) if short_query else "OTHER"
             # 短い相づちは意味ベクトルが巨大な汎用クラスタに吸い込まれやすい。
             # semantic-only 経路では高い閾値を要求し、会話行為も一致させる。
-            dense_threshold = max(cfg.dense_min_sim, 0.78) if short_query else cfg.dense_min_sim
+            dense_threshold = max(cfg.dense_only_min_sim, 0.78) if short_query else cfg.dense_only_min_sim
             for _sim, idx in self.dense.search(query_semantic, cfg.dense_candidates * 8, dense_threshold):
                 if idx in seen or not self._is_valid_pair(idx):
                     continue
@@ -1842,10 +1879,11 @@ class Himawaria:
     def _lexical_candidates(self, query_tokens: list[str]) -> list[tuple[float, int]]:
         """転置索引で絞り込み、(TF-IDFスコア, idx) の候補を返す。"""
         cfg = self.config
-        query_set = set(query_tokens)
         query_vector = self.index.query_vector(query_tokens)
         if not query_vector:
             return []
+        # 「bot、」由来の bo/ot/t、 や「って」だけで min_query_matches を満たせてしまうので、一致数は内容語で数える
+        query_set = set(self.index.content_tokens(query_tokens))
 
         min_matches = min(cfg.min_query_matches, len(query_set))
         check_coverage = len(query_set) >= 4
@@ -2067,7 +2105,7 @@ class Himawaria:
                 + cfg.context_score_weight * context_norm[i]
                 + cfg.history_score_weight * history_norm[i]
                 + cfg.bot_history_score_weight * bot_norm[i]
-                + (cfg.good_tag_bonus if it.good else 0.0)
+                + (cfg.good_tag_bonus * text_norm[i] if it.good else 0.0)
                 + cfg.chara_style_weight * style_norm[i]
                 # 意味は候補間の相対 (min-max) ではなく絶対尺度で採点する。全員が意味的に遠ければ加点も0のまま
                 + cfg.semantic_score_weight
@@ -2083,7 +2121,7 @@ class Himawaria:
 
         # 返信の根拠は「文字が合っている」か「意味が十分近い」のどちらか。尺度の違う2つの値は混ぜず、別々に判定する
         lexical_ok = best.text > cfg.min_text_score
-        semantic_ok = cfg.dense_candidates > 0 and best.semantic >= cfg.dense_min_sim
+        semantic_ok = cfg.dense_candidates > 0 and best.semantic >= cfg.dense_only_min_sim
         if not (lexical_ok or semantic_ok):
             logger.info(
                 "返信見送り: TF-IDF類似度 (%.4f) も意味類似度 (%.4f) も不足 (force=%s)",
