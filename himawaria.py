@@ -1683,6 +1683,8 @@ class Himawaria:
             speaker = "!input-" + u
         else:
             speaker = u
+        if direct_learning and self.last_previous_input_user != "":
+            x = x.replace(self.last_previous_input_user, "[YOU]")
         self._register_names([speaker])
 
         sentences = self.memory["sentence"]
@@ -1715,7 +1717,10 @@ class Himawaria:
             flag = sentences[self.heart + 1][0]
             if flag in SYSTEM_MARKERS:
                 logger.info("このメッセージは%s", "良い" if flag == "!good" else "悪い")
-                self.learn_sentence(flag, "!system")
+                # !good は人間が付けたものだけを信用する。採用元の !good を新しい発言へ複製すると、
+                # 過去に間違って付いた !good が、採用されるたびに自動で増えていく (誤りの増幅)。
+                if flag != "!good":
+                    self.learn_sentence(flag, "!system")
 
     # ------------------------------------------------------------------
     # 索引
@@ -1813,9 +1818,8 @@ class Himawaria:
             return False
         source, response = sentences[idx], sentences[idx + 1]
         response_text = response[0]
-        # 自分自身の過去の発言は、検索の起点 (ベース発言) にしない。
-        # 「!」「!output」は _is_bot_entry が自分の発言として判定する。
-        if _is_bot_entry(source):
+        #自分自身の過去の発言を発言の候補（ベース発言）とすることはできない。
+        if response[1] in "!":
             return False
         if _is_system_or_marker(response):
             return False
