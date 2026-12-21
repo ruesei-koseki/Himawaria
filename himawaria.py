@@ -2200,8 +2200,35 @@ class Himawaria:
         names.update(self.my_names)
         self.tokenizer.register_words(names)
 
+    def _has_protected_fusion(self, after: str, before: str) -> bool:
+        """保護単語が単独の置換ではなく、他の単語とくっついたルールを生成するか判定する。"""
+        protected = self.tokenizer.forced_words
+        if not protected:
+            return False
+
+        b_tokens = self.tokenizer.tokenize(before, drop_threshold=0.4, extra_words=PLACEHOLDERS)
+        a_tokens = self.tokenizer.tokenize(after, drop_threshold=0.4, extra_words=PLACEHOLDERS)
+
+        # 1. トークン分割の時点で保護単語が他と癒着している場合
+        if any(w in before and w not in b_tokens for w in protected):
+            return True
+        if any(w in after and w not in a_tokens for w in protected):
+            return True
+
+        # 2. 差分抽出の結果、保護単語が他の文字と合体した置換ルール（「今」->「華扇、今」等）になる場合
+        rules = self.contextual_word_replacer.extract_token_replacements(b_tokens, a_tokens)
+        for rule in rules:
+            for side in ("".join(rule["old"]), "".join(rule["new"])):
+                if side not in protected and any(w in side for w in protected):
+                    return True
+        return False
+
     def _remember_replacement(self, after: str, before: str):
-        if not after or not before:
+        if not after or not before or after == before:
+            return
+
+        # 保護単語が他の単語とくっつくルールが含まれるペアは記録しない
+        if self._has_protected_fusion(after, before):
             return
 
         # 同一ペアが既にあれば削除し、最新の位置に移す
