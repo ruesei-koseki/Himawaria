@@ -38,7 +38,8 @@ botに「アンピン」というと、チャンネルを動けるようにな�
 2. ```pip install discord.py```
 2. ```pip install fluxer.py``` （もし使うのであれば）
 3. ```pip install rapidfuzz```
-4. ```cp sample mybot```
-5. mybot/settings.jsonを設定
-6. mybot/chara_styleでキャラクターの口調の例をテキストファイルで指定
-7. ```python disc.py mybot```
+4. ```pip install numpy```
+5. ```cp sample mybot```
+6. mybot/settings.jsonを設定
+7. mybot/chara_styleでキャラクターの口調の例をテキストファイルで指定
+8. ```python disc.py mybot```
