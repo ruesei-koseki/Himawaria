@@ -6,6 +6,8 @@ import re
 from fluxer import Bot, Message
 import asyncio
 import himawaria
+import aiohttp
+
 
 # 1. himawari_instance の初期化処理
 himawaria_instance = None
@@ -31,6 +33,7 @@ is_active_learning = True
 kaisu = 0
 dt = datetime.datetime.now()
 hold_message = [None, None]
+nick_cache = {}  # {(guild_id, user_id): (ニックネーム, 取得時刻)} の形式で保存
 
 # 2. Botインスタンスの作成 (Client ではなく Bot を使用)
 bot = Bot(command_prefix="!")
@@ -141,6 +144,31 @@ async def speak(result):
 async def on_ready():
     global lastMessage, messages
     print('ログインしました')
+
+    # --- 公式API仕様: PATCH https://fluxer.app{guild_id}/members/@me ---
+    bot_nick = himawaria_instance.get_settings()["myname"]
+    guilds = getattr(bot, "guilds", [])
+    if isinstance(guilds, dict):
+        guilds = guilds.values()
+
+    headers = {
+        "Authorization": f"Bot {TOKEN}",
+        "Content-Type": "application/json",
+    }
+    async with aiohttp.ClientSession() as session:
+        for guild in guilds:
+            try:
+                url = "https://api.fluxer.app" + "/v1/guilds/" + f"{guild.id}/members/@me"
+                async with session.patch(url, headers=headers, json={"nick": bot_nick}) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        print(f"サーバー ({guild.id}) のニックネームを「{data.get('nick', bot_nick)}」に変更しました")
+                    else:
+                        print(f"ニックネーム変更失敗 ({guild.id}): {resp.status} {await resp.text()}")
+            except Exception as e:
+                print(f"ニックネーム設定エラー ({guild.id}): {e}")
+    # ---------------------------------------------------------------------------------
+
     asyncio.create_task(cron())
         
     himawaria_instance.receive("通知: 貴方は目を覚ましました。", "!system", is_active_learning=is_active_learning, reply=True)
@@ -150,6 +178,8 @@ async def on_ready():
     himawaria_instance.receive(dt_now.strftime('%Y / %m / %d %H : %M : %S'), "!systemClock")
     lastMessage = [dt_now.strftime('%Y / %m / %d %H : %M : %S'), "!systemClock"]
     messages.append([dt_now.strftime('%Y / %m / %d %H : %M : %S'), "!systemClock"])
+
+
 
 # 4. メッセージ受信イベント
 @bot.event
@@ -164,7 +194,54 @@ async def on_message(message: Message):
     is_dm = getattr(message.channel, 'type', None) == 'dm' or hasattr(message.channel, 'recipient')
 
     if message.channel == channel or bool(re.search(himawaria_instance.get_settings()["mynames"], message.content)) or is_dm:
-        username = message.author.display_name.split("#")[0]
+        # --- 修正: キャッシュ対応＆サーバーニックネーム優先取得 ---
+        nick = None
+        if not is_dm:
+            guild = getattr(message, "guild", None) or getattr(message.channel, "guild", None)
+            guild_id = getattr(message, "guild_id", None) or getattr(message.channel, "guild_id", None) or getattr(guild, "id", None)
+            user_id = message.author.id
+
+            if guild_id:
+                cache_key = (str(guild_id), str(user_id))
+                now = time.time()
+
+                # キャッシュが有効（10分以内）ならAPIを叩かず再利用
+                if cache_key in nick_cache and now - nick_cache[cache_key][1] < 600:
+                    nick = nick_cache[cache_key][0]
+                else:
+                    # 1. fluxer.py 公式の fetch_member を優先使用
+                    if guild and hasattr(guild, "fetch_member"):
+                        try:
+                            member = await guild.fetch_member(user_id)
+                            nick = getattr(member, "nick", None)
+                        except Exception:
+                            pass
+
+                    # 2. 取得できなければ公式REST API（api.fluxer.app）から直接取得
+                    if not nick:
+                        try:
+                            url = "https://api.fluxer.app" + f"/v1/guilds/{guild_id}/members/{user_id}"
+                            headers = {"Authorization": f"Bot {TOKEN}"}
+                            async with aiohttp.ClientSession() as session:
+                                async with session.get(url, headers=headers) as resp:
+                                    if resp.status == 200:
+                                        member_data = await resp.json()
+                                        nick = member_data.get("nick")
+                        except Exception:
+                            pass
+
+                    # 取得結果をキャッシュに保存（ニックネーム未設定時は None を保存して再検索を防ぐ）
+                    nick_cache[cache_key] = (nick, now)
+
+        # 3. ニックネームがなければ display_name / global_name / username にフォールバック
+        raw_name = (
+            nick
+            or getattr(message.author, "display_name", None)
+            or getattr(message.author, "global_name", None)
+            or getattr(message.author, "username", "誰か")
+        )
+        username = str(raw_name).split("#")[0]
+        # -------------------------------------------------------
         
         if message.channel != channel:
             try:

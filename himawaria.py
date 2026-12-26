@@ -82,6 +82,7 @@ NOISE_PREFIXES = ("!command", "通知:")  # 会話ではない行 (コマンド�
 BOT_SPEAKERS = frozenset({"!", "!output", "bot", "init"})
 BOT_OUTPUT_SPEAKERS = frozenset({"!", "!output"})
 RESERVED_SPEAKERS = frozenset({"!input", "!output", "!system"})
+DEFAULT_USER = "あんた"  # 相手の名前が分からないときの呼び方。誰かの名前ではないので置換ルールにしない
 
 MAX_SENTENCES = 1_600_000
 LOG_LIMIT = 9
@@ -1207,16 +1208,23 @@ class ContextualWordReplacer:
     FORCED_SPLIT_COMMON_RATIO = 0.02  # 1文字の語をルールにしてよいかの判断に使う「ありふれている」の閾値
 
     def _is_common(self, text: str) -> bool:
-        """記憶の中でありふれている文字列か。頻度が分からないとき (commonness_func が無い) は False"""
-        if self.commonness_func is None:
-            return False
-        return self.commonness_func(text) >= self.FORCED_SPLIT_COMMON_RATIO
+        """記憶の中でありふれている文字列か。頻度が分からないときは False"""
+        ratio = self._doc_ratio(text)
+        return ratio is not None and ratio >= self.FORCED_SPLIT_COMMON_RATIO
 
     def _is_rare(self, text: str) -> bool:
-        """記憶の中で稀な文字列か。頻度が分からないときは稀とは言えない (安全側＝文脈を要求する)"""
-        if self.commonness_func is None:
+        """記憶の中で稀な文字列か。頻度が分からないときは稀とは言えない (安全側＝文脈を要求する)
+
+        1文字は、頻度が低くても他の語の一部 (「かわいい」の「わ」など) でありうるので、稀な語とはみなさない。
+        """
+        if len(text) < self.MIN_RULE_CHARS:
             return False
-        return self.commonness_func(text) < self.RARE_WORD_RATIO
+        ratio = self._doc_ratio(text)
+        return ratio is not None and ratio < self.RARE_WORD_RATIO
+
+    def _doc_ratio(self, text: str) -> float | None:
+        """text を含む発言の割合。分からないときは None (0.0 は「一度も出ない」の意味)"""
+        return None if self.commonness_func is None else self.commonness_func(text)
 
     def _is_usable_rule(self, old_tokens: list[str], new_tokens: list[str]) -> bool:
         """文字種に依存せず、誤適用しにくい置換ルールだけを採用する。"""
@@ -1235,7 +1243,7 @@ class ContextualWordReplacer:
         # 短い文字列は誤一致しやすい。登録語、または記憶内で十分に稀な語だけ許可する。
         # 文字種ではなく、実際のコーパス頻度で判断する。頻度情報が無ければ安全側に倒す。
         if len(old_text) < self.MIN_RULE_CHARS and old_text not in self.protected_words:
-            if self.commonness_func is None or self._is_common(old_text):
+            if self._doc_ratio(old_text) is None or self._is_common(old_text):
                 return False
 
         if len(old_tokens) > self.MAX_RULE_TOKENS or len(new_tokens) > self.MAX_RULE_TOKENS:
@@ -1451,6 +1459,12 @@ class ContextualWordReplacer:
             a_tokens = tokenizer_func(after, drop_threshold=0.4, extra_words=PLACEHOLDERS)
             all_rules.extend(self.extract_token_replacements(b_tokens, a_tokens))
 
+        # 仮の呼び名が絡むルールは捨てる (過去に保存された履歴の分もここで無効になる)
+        all_rules = [
+            r for r in all_rules
+            if DEFAULT_USER not in ("".join(r["old"]), "".join(r["new"]))
+        ]
+
         # プレースホルダーを置換元・置換先に含むルールは捨てる
         all_rules = [
             r for r in all_rules
@@ -1498,6 +1512,334 @@ class ContextualWordReplacer:
 
         return "".join(tokens)
 
+
+@dataclass(slots=True)
+class _ChunkBeam:
+    chunks: tuple[str, ...]
+    logprob: float
+    relevance: float = 0.0
+    finished: bool = False
+
+
+class ChunkComposer:
+    """会話記憶のチャンク遷移を使う、小規模な条件付きBeam Search生成器。
+
+    roleラベルは人手で付けず、同一発言内の左右文脈と遷移統計に任せる。
+    初期版では既存NgramTokenizerの分割結果をチャンクとして扱う。
+    """
+
+    EOS = "<EOS>"
+    BOS = "<BOS>"
+
+    def __init__(self, tokenizer, semantic_space=None, beam_width=5,
+                 max_chunks=20, max_candidates=100, max_seed_replies=8):
+        self.tokenizer = tokenizer
+        self.semantic_space = semantic_space
+        self.beam_width = max(1, int(beam_width))
+        self.max_chunks = max(2, int(max_chunks))
+        self.max_candidates = max(10, int(max_candidates))
+        self.max_seed_replies = max(1, int(max_seed_replies))
+        self.transitions: dict[str, Counter] = {}
+        self.starts: Counter = Counter()
+        self.chunk_counts: Counter = Counter()
+        # roleを固定ラベルで付けず、左右の出現文脈を潜在的な機能表現として保持する。
+        self.left_context: dict[str, Counter] = {}
+        self.right_context: dict[str, Counter] = {}
+        self.ready = False
+        self._trained_size = -1
+
+    def tokenize(self, text: str) -> list[str]:
+        # 意味語の境界は tokenize_words に任せ、間にある句読点・空白は
+        # 元の文字列から回収する。これにより出力時に表記を失わない。
+        words = self.tokenizer.tokenize_words(text, cohesion_threshold=0.4)
+        if not words:
+            return [text] if text else []
+        chunks: list[str] = []
+        cursor = 0
+        for word in words:
+            pos = text.find(word, cursor)
+            if pos < 0:
+                # tokenizer側の正規化等で位置を復元できない場合は安全に全体を1単位にする。
+                return [text]
+            if pos > cursor:
+                chunks.append(text[cursor:pos])
+            chunks.append(word)
+            cursor = pos + len(word)
+        if cursor < len(text):
+            chunks.append(text[cursor:])
+        return [c for c in chunks if c]
+
+    def train(self, entries: Sequence, *, max_entries: int = 100_000) -> None:
+        transitions: dict[str, Counter] = {}
+        starts: Counter = Counter()
+        counts: Counter = Counter()
+        left_context: dict[str, Counter] = {}
+        right_context: dict[str, Counter] = {}
+        # 末尾の記憶を使う。発言をまたいだ遷移は絶対に学習しない。
+        usable = entries[-max_entries:]
+        for entry in usable:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                continue
+            text, speaker = entry[0], str(entry[1])
+            if not _is_bot_entry((text, speaker)):
+                continue
+            chunks = self.tokenize(text)
+            if not chunks:
+                continue
+            starts[chunks[0]] += 1
+            counts.update(chunks)
+            for i, chunk in enumerate(chunks):
+                left = chunks[i - 1] if i else self.BOS
+                right = chunks[i + 1] if i + 1 < len(chunks) else self.EOS
+                left_context.setdefault(chunk, Counter())[left] += 1
+                right_context.setdefault(chunk, Counter())[right] += 1
+            for left, right in zip(chunks, chunks[1:]):
+                transitions.setdefault(left, Counter())[right] += 1
+            transitions.setdefault(chunks[-1], Counter())[self.EOS] += 1
+        self.transitions = transitions
+        self.starts = starts
+        self.chunk_counts = counts
+        self.left_context = left_context
+        self.right_context = right_context
+        self.ready = bool(starts and transitions)
+        self._trained_size = len(entries)
+
+    def observe(self, text: str) -> None:
+        """学習済みモデルへ新しいボット発言を増分追加する。"""
+        chunks = self.tokenize(text)
+        if not chunks:
+            return
+        self.starts[chunks[0]] += 1
+        self.chunk_counts.update(chunks)
+        for i, chunk in enumerate(chunks):
+            left = chunks[i - 1] if i else self.BOS
+            right = chunks[i + 1] if i + 1 < len(chunks) else self.EOS
+            self.left_context.setdefault(chunk, Counter())[left] += 1
+            self.right_context.setdefault(chunk, Counter())[right] += 1
+        for left, right in zip(chunks, chunks[1:]):
+            self.transitions.setdefault(left, Counter())[right] += 1
+        self.transitions.setdefault(chunks[-1], Counter())[self.EOS] += 1
+        self.ready = True
+        self._trained_size += 1
+
+    def _transition_logprob(self, left: str, right: str) -> float:
+        row = self.transitions.get(left)
+        if not row:
+            return -12.0
+        # Add-one smoothing over the observed outgoing candidates.
+        total = sum(row.values())
+        return math.log((row.get(right, 0) + 0.15) / (total + 0.15 * (len(row) + 1)))
+
+    def _relevance(self, text: str, query_vector=None) -> float:
+        if self.semantic_space is None or query_vector is None:
+            return 0.0
+        vec = self.semantic_space.embed_text(text)
+        if vec is None:
+            return 0.0
+        try:
+            return max(-1.0, min(1.0, float(vec @ query_vector)))
+        except (TypeError, ValueError):
+            return 0.0
+
+    @staticmethod
+    def _lexical_relevance(text: str, query: str) -> float:
+        """文字n-gramの重なり。意味ベクトルが弱い短文でも話題性を残す。"""
+        q = set(tokenize_ngrams(query))
+        t = set(tokenize_ngrams(text))
+        if not q or not t:
+            return 0.0
+        # 入力側を基準にした適合率。長い返答が有利になりすぎない。
+        return len(q & t) / len(q)
+
+    @staticmethod
+    def _is_punctuation(chunk: str) -> bool:
+        return bool(chunk) and all(unicodedata.category(c).startswith(('P', 'Z')) for c in chunk)
+
+    def compose(
+        self,
+        query: str,
+        reply_seeds: Sequence[tuple[str, float]],
+        *,
+        avoid: Sequence[str] = (),
+    ) -> str | None:
+        """入力条件付きBeam Search。
+
+        返信候補の冒頭2チャンクを固定する旧方式をやめ、候補は「開始チャンク」の
+        手掛かりとしてだけ使う。以降は入力との関連性・遷移確率・重複ペナルティを
+        各ステップで評価する。
+        """
+        if not self.ready or not reply_seeds:
+            return None
+
+        query_vector = (
+            self.semantic_space.embed_text(query)
+            if self.semantic_space is not None and getattr(self.semantic_space, "ready", False)
+            else None
+        )
+        # 同じ開始語ばかりにならないよう、候補返信を重複排除して開始点を分散。
+        seed_scores: dict[str, float] = {}
+        seed_texts: dict[str, str] = {}
+        for reply, raw_score in reply_seeds:
+            chunks = self.tokenize(reply)
+            if not chunks:
+                continue
+            first = chunks[0]
+            score = max(0.0, min(1.0, float(raw_score)))
+            if first not in seed_scores or score > seed_scores[first]:
+                seed_scores[first] = score
+                seed_texts[first] = reply
+        if not seed_scores:
+            return None
+
+        # 低スコア候補も一定数残し、毎回同じ一つの開始点に固定されるのを防ぐ。
+        starts = sorted(seed_scores, key=seed_scores.get, reverse=True)[:max(self.max_seed_replies, 12)]
+        beams: list[_ChunkBeam] = []
+        for first in starts:
+            seed_bonus = 0.20 * math.log(max(1e-4, seed_scores[first]))
+            rel = self._relevance(first, query_vector)
+            lex = self._lexical_relevance(first, query)
+            beams.append(_ChunkBeam((first,), seed_bonus + 0.55 * rel + 0.25 * lex, rel))
+
+        avoid_norm = [unicodedata.normalize('NFKC', a or '').strip() for a in avoid if a]
+        completed: list[_ChunkBeam] = []
+        for _ in range(self.max_chunks):
+            expanded: list[_ChunkBeam] = []
+            for beam in beams:
+                last = beam.chunks[-1]
+                row = self.transitions.get(last, Counter())
+                if not row:
+                    continue
+                choices = row.most_common(self.max_candidates)
+                for nxt, _count in choices:
+                    if nxt == self.EOS:
+                        text = ''.join(beam.chunks).strip()
+                        if len(beam.chunks) >= 2 and len(text) >= 4:
+                            completed.append(_ChunkBeam(beam.chunks, beam.logprob + self._transition_logprob(last, nxt), beam.relevance, True))
+                        continue
+                    if len(beam.chunks) >= 2 and nxt == beam.chunks[-1] == beam.chunks[-2]:
+                        continue
+                    # 既出の同一チャンクを連発する経路を抑える (句読点は除外)。
+                    if not self._is_punctuation(nxt) and beam.chunks.count(nxt) >= 2:
+                        continue
+                    seq = beam.chunks + (nxt,)
+                    # 直近2〜5チャンクの並びが既出なら、その句を丸ごと再生成する経路を拒否。
+                    repeated_phrase = False
+                    for width in range(2, min(5, len(seq) // 2 + 1) + 1):
+                        tail = seq[-width:]
+                        phrase = ''.join(tail)
+                        if len(phrase.strip()) < 5:
+                            continue
+                        for start in range(0, len(seq) - 2 * width + 1):
+                            if tuple(seq[start:start + width]) == tuple(tail):
+                                repeated_phrase = True
+                                break
+                        if repeated_phrase:
+                            break
+                    if repeated_phrase:
+                        continue
+                    text = ''.join(seq)
+                    semantic = self._relevance(text, query_vector)
+                    lexical = self._lexical_relevance(text, query)
+                    # 入力との適合度を毎回評価。遷移確率だけで人気定型文に流れるのを防ぐ。
+                    step_score = (
+                        self._transition_logprob(last, nxt)
+                        + 0.90 * semantic
+                        + 0.42 * lexical
+                    )
+                    # 過去の直近返答と同一・酷似する経路にペナルティ。
+                    normalized = unicodedata.normalize('NFKC', text).strip()
+                    if any(normalized == old for old in avoid_norm):
+                        step_score -= 2.5
+                    elif any(len(normalized) > 4 and len(old) > 4 and
+                             Levenshtein.normalized_similarity(normalized, old) >= 0.82
+                             for old in avoid_norm):
+                        step_score -= 1.25
+                    expanded.append(_ChunkBeam(seq, beam.logprob + step_score, semantic, False))
+
+            if not expanded:
+                break
+
+            # 同じ文面・同じ末尾に探索枠を独占させない。上位候補を多様性込みで選ぶ。
+            expanded.sort(
+                key=lambda item: (
+                    item.logprob / (max(1, len(item.chunks)) ** 0.72)
+                    + 0.25 * item.relevance
+                ),
+                reverse=True,
+            )
+            selected: list[_ChunkBeam] = []
+            seen_text: set[str] = set()
+            seen_last: Counter = Counter()
+            for item in expanded:
+                text = ''.join(item.chunks)
+                if text in seen_text or seen_last[item.chunks[-1]] >= 2:
+                    continue
+                selected.append(item)
+                seen_text.add(text)
+                seen_last[item.chunks[-1]] += 1
+                if len(selected) >= self.beam_width:
+                    break
+            beams = selected
+            if not beams:
+                break
+
+        if not completed:
+            return None
+
+        def final_rank(item: _ChunkBeam) -> float:
+            text = ''.join(item.chunks).strip()
+            score = item.logprob / (max(1, len(item.chunks)) ** 0.72)
+            score += 0.35 * self._relevance(text, query_vector)
+            score += 0.18 * self._lexical_relevance(text, query)
+            normalized = unicodedata.normalize('NFKC', text)
+            for old in avoid_norm:
+                if normalized == old:
+                    score -= 3.0
+                elif len(normalized) > 4 and len(old) > 4:
+                    score -= 1.5 * Levenshtein.normalized_similarity(normalized, old)
+            return score
+
+        # 上位数件から確率的に選ぶ。常に最頻の定型文を返す挙動を緩和。
+        ranked = sorted(completed, key=final_rank, reverse=True)
+        unique: list[_ChunkBeam] = []
+        seen: set[str] = set()
+        for item in ranked:
+            text = ''.join(item.chunks).strip()
+            if text and text not in seen:
+                unique.append(item)
+                seen.add(text)
+            if len(unique) >= 4:
+                break
+        if not unique:
+            return None
+        if len(unique) == 1:
+            best = unique[0]
+        else:
+            scores = [final_rank(item) for item in unique]
+            # 上位候補を中心に、差が小さいほど多様性を出す。
+            top = scores[0]
+            weights = [math.exp(max(-8.0, (score - top) * 1.8)) for score in scores]
+            best = random.choices(unique, weights=weights, k=1)[0]
+
+        result = ''.join(best.chunks).strip()
+        if len(result) < 2 or result == query.strip():
+            return None
+        # 連続した長い部分文字列の完全重複を最終段階でも除外する。
+        normalized_result = unicodedata.normalize('NFKC', result)
+        for width in range(min(24, len(normalized_result) // 2), 4, -1):
+            found = False
+            for start in range(0, len(normalized_result) - 2 * width + 1):
+                phrase = normalized_result[start:start + width]
+                if phrase.strip() and normalized_result.find(phrase, start + width) >= 0:
+                    found = True
+                    break
+            if found:
+                return None
+        if any(Levenshtein.normalized_similarity(result, old) >= 0.92 for old in avoid_norm if old):
+            # 似た返答しか生成できないなら、無理に新文を捏造せず従来検索へ戻す。
+            return None
+        return result
+
 # ---------------------------------------------------------------------------
 # 本体
 # ---------------------------------------------------------------------------
@@ -1540,8 +1882,8 @@ class Himawaria:
         self.last_input_similar_user = ""
         self.pre_heart = 0
         self.heart = 0
-        self.last_user = "あんた"
-        self.last_user_replied = "あんた"
+        self.last_user = DEFAULT_USER
+        self.last_user_replied = DEFAULT_USER
         self.current_voice: str | None = None
         self.user_log: list = [None] * 10
         self.word_replacer_memory_after: list[str] = []
@@ -1564,6 +1906,16 @@ class Himawaria:
             protected_words=self.tokenizer.forced_words,
             commonness_func=self._string_doc_ratio,
         )
+        self.chunk_composer = ChunkComposer(
+            tokenizer=self.tokenizer,
+            semantic_space=self.semantic_learner,
+            beam_width=18,
+            max_chunks=24,
+            max_candidates=120,
+            max_seed_replies=16,
+        )
+        self.chunk_generation_enabled = True
+        self._chunk_model_dirty = True
         self._commonness_cache: dict[str, float] = {}
         self._commonness_stamp = 0
         self._semantic_trained_size: int | None = None
@@ -1585,6 +1937,10 @@ class Himawaria:
     @property
     def my_names(self) -> list[str]:
         return [n for n in self.settings.get("mynames", "").split("|") if n]
+
+    def _my_name(self) -> str:
+        """[ME] に入れる名前。settings に myname が無ければ mynames の先頭を使う。"""
+        return self.settings.get("myname") or next(iter(self.my_names), "")
 
     def _load_initial_data(self):
         """設定・記憶・キャラクター口調ファイルの読み込み"""
@@ -1691,6 +2047,11 @@ class Himawaria:
         sentences.append([x, speaker])
         if _is_trainable(x, speaker):
             self.tokenizer.train([x])
+        if _is_bot_entry((x, speaker)):
+            if self.chunk_composer.ready and not self._chunk_model_dirty:
+                self.chunk_composer.observe(x)
+            else:
+                self._chunk_model_dirty = True
 
         overflow = len(sentences) - self.max_sentences + 1
         if overflow > 0:
@@ -1733,12 +2094,15 @@ class Himawaria:
 
     COMMONNESS_MIN_SENTENCES = 200  # 記憶がこれより少ないと頻度は当てにならないので、ありふれているとは判断しない
 
-    def _string_doc_ratio(self, text: str) -> float:
-        """記憶の発言のうち、text を含むものの割合。結果は記憶が1割増えるまで使い回す。"""
+    def _string_doc_ratio(self, text: str) -> float | None:
+        """記憶の発言のうち、text を含むものの割合。結果は記憶が1割増えるまで使い回す。
+
+        記憶が少なくて割合が当てにならないうちは None (分からない) を返す。
+        """
         sentences = self.memory["sentence"]
         size = len(sentences)
         if size < self.COMMONNESS_MIN_SENTENCES:
-            return 0.0
+            return None
         if abs(size - self._commonness_stamp) > 0.1 * max(size, 1):
             self._commonness_cache.clear()
             self._commonness_stamp = size
@@ -1749,9 +2113,10 @@ class Himawaria:
         return ratio
 
     def _invalidate_indexes(self):
-        """先頭削除・途中挿入でidxがずれたとき、両方の索引の全再構築を予約する"""
+        """先頭削除・途中挿入でidxがずれたとき、各モデルの全再構築を予約する"""
         self.index.invalidate()
         self.dense.invalidate()
+        self._chunk_model_dirty = True
 
     def _ensure_index(self):
         self.index.sync(self.memory["sentence"])
@@ -1768,6 +2133,12 @@ class Himawaria:
                 return
         self.semantic_learner.train_from_memory(sentences, self.tokenizer)
         self._semantic_trained_size = len(sentences)
+
+    def _ensure_chunk_model(self):
+        """チャンク遷移モデルを必要時だけ再学習する。"""
+        if self._chunk_model_dirty or not self.chunk_composer.ready:
+            self.chunk_composer.train(self.memory["sentence"])
+            self._chunk_model_dirty = False
 
     # ------------------------------------------------------------------
     # 返信探索
@@ -1839,6 +2210,21 @@ class Himawaria:
             str(self.last_bot_base or ""),
         )
 
+    def _retrieval_profile(self) -> tuple[int, float, float, bool, str]:
+        """記憶量に応じた検索条件を返す。初期は文字一致を緩め、意味検索への依存を避ける。"""
+        n = self.index.doc_count
+        if n < 40:
+            return 1, 0.005, 0.020, False, "early"
+        if n < 200:
+            return 1, 0.015, 0.035, False, "growing"
+        return (
+            self.config.min_query_matches,
+            self.config.min_tfidf_candidate_score,
+            self.config.min_text_score,
+            True,
+            "mature",
+        )
+
     def _collect_candidates(
         self, query_tokens: list[str], query_semantic=None, query_text: str = ""
     ) -> list[tuple[float, int]]:
@@ -1855,7 +2241,8 @@ class Himawaria:
         cfg = self.config
         candidates = self._lexical_candidates(query_tokens)
 
-        if query_semantic is not None and cfg.dense_candidates > 0:
+        _min_matches, _candidate_floor, _reply_floor, dense_ready, phase = self._retrieval_profile()
+        if query_semantic is not None and cfg.dense_candidates > 0 and dense_ready:
             seen = {idx for _, idx in candidates}
             query_vector = self.index.query_vector(query_tokens)
             added = 0
@@ -1889,8 +2276,9 @@ class Himawaria:
         # 「bot、」由来の bo/ot/t、 や「って」だけで min_query_matches を満たせてしまうので、一致数は内容語で数える
         query_set = set(self.index.content_tokens(query_tokens))
 
-        min_matches = min(cfg.min_query_matches, len(query_set))
-        check_coverage = len(query_set) >= 4
+        min_required, candidate_floor, _reply_floor, _dense_ready, phase = self._retrieval_profile()
+        min_matches = min(min_required, len(query_set))
+        check_coverage = len(query_set) >= 4 and phase == "mature"
 
         # 1) 安いチェック(一致数・コサイン)だけで全候補をふるいにかける
         scored: list[tuple[float, int]] = []
@@ -1900,7 +2288,7 @@ class Himawaria:
             if check_coverage and match_count / len(query_set) < cfg.min_coverage:
                 continue
             score = self.index.cosine(query_vector, idx)
-            if score <= cfg.min_tfidf_candidate_score:
+            if score <= candidate_floor:
                 continue
             if self._has_good_tag(idx):
                 score *= cfg.good_tag_multiplier
@@ -2124,8 +2512,10 @@ class Himawaria:
         best = top[0]
 
         # 返信の根拠は「文字が合っている」か「意味が十分近い」のどちらか。尺度の違う2つの値は混ぜず、別々に判定する
-        lexical_ok = best.text > cfg.min_text_score
-        semantic_ok = cfg.dense_candidates > 0 and best.semantic >= cfg.dense_only_min_sim
+        _min_matches, _candidate_floor, reply_floor, dense_ready, phase = self._retrieval_profile()
+        lexical_ok = best.text > reply_floor
+        semantic_ok = dense_ready and cfg.dense_candidates > 0 and best.semantic >= cfg.dense_only_min_sim
+        logger.debug("検索段階=%s / 記憶=%d / 返信閾値=%.3f", phase, self.index.doc_count, reply_floor)
         if not (lexical_ok or semantic_ok):
             logger.info(
                 "返信見送り: TF-IDF類似度 (%.4f) も意味類似度 (%.4f) も不足 (force=%s)",
@@ -2161,25 +2551,55 @@ class Himawaria:
             logger.info("検索候補なし: TF-IDF・意味のどちらでも候補がありません (force=%s)", force)
             return None
 
-        best = self._pick_best(self._score_candidates(candidates, x, u, query_semantic), force)
+        scored_candidates = self._score_candidates(candidates, x, u, query_semantic)
+        best = self._pick_best(scored_candidates, force)
         if best is None:
             return None
 
         source, response = sentences[best.idx], sentences[best.idx + 1]
+        # 既存検索で得た上位返信を材料に、チャンク合成を試す。失敗時は従来返信へ戻す。
+        generated = None
+        if self.chunk_generation_enabled:
+            self._ensure_chunk_model()
+            # 上位候補を返信文単位で重複排除し、少し広めに生成器へ渡す。
+            seed_items = heapq.nlargest(48, scored_candidates, key=lambda it: it.final)
+            seeds = []
+            seen_seed_texts = set()
+            for item in seed_items:
+                if item.idx + 1 >= len(sentences) or not _is_bot_entry(sentences[item.idx + 1]):
+                    continue
+                reply_text = str(sentences[item.idx + 1][0])
+                if reply_text in seen_seed_texts:
+                    continue
+                seen_seed_texts.add(reply_text)
+                seeds.append((reply_text, max(1e-4, min(1.0, item.final + 0.1))))
+                if len(seeds) >= 24:
+                    break
+            generated = self.chunk_composer.compose(
+                x,
+                seeds,
+                avoid=(self.last_bot_response, self.last_bot_base),
+            )
+            if generated:
+                logger.info("チャンク合成返信: %s", generated)
+        if generated:
+            response_text = generated
+        else:
+            response_text = response[0]
         logger.info(
             "類似: %s, idx: %d, TF-IDF: %.4f, context: %.4f, history: %.4f, bot: %.4f, "
             "style: %.4f, semantic: %.4f, final: %.3f%s, force=%s",
             source[0], best.idx, best.text, best.context, best.history, best.bot, best.style,
             best.semantic, best.final, " [★good優遇]" if best.good else "", force,
         )
-        logger.info("返信: %s, idx: %d", response[0], best.idx + 1)
+        logger.info("返信: %s, idx: %d", response_text, best.idx + 1)
 
         self.last_input_similar = source[0]
         self.last_input_similar_user = source[1]
         self.heart = best.idx + 1
         self.last_bot_base_user = response[1]
         self.last_bot_base = response[0]
-        return response[0]
+        return response_text
 
     # ------------------------------------------------------------------
     # 単語置換
@@ -2225,6 +2645,8 @@ class Himawaria:
 
     def _remember_replacement(self, after: str, before: str):
         if not after or not before or after == before:
+            return
+        if DEFAULT_USER in (after, before):
             return
 
         # 保護単語が他の単語とくっつくルールが含まれるペアは記録しない
@@ -2376,7 +2798,7 @@ class Himawaria:
             self_names=self.my_names, base_speaker=self._person_name(base_user) or "",
         )
         result = result.replace("[YOU]", self.last_user)
-        result = result.replace("[ME]", self.settings["myname"])
+        result = result.replace("[ME]", self._my_name())
         self._remember_name_echo(result, base_text)
         self._remember_self_name(base_user)
         self._truncate_replacer_memory()
@@ -2426,7 +2848,7 @@ class Himawaria:
             self_names=self.my_names, base_speaker=self._person_name(self.last_bot_base_user) or "",
         )
         result = result.replace("[YOU]", self.last_user)
-        result = result.replace("[ME]", self.settings["myname"])
+        result = result.replace("[ME]", self._my_name())
 
         self.current_voice = result
         logger.info("座標: %d / ログ: %s / 心の声: %s", self.heart, self.user_log, result)
