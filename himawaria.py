@@ -1177,7 +1177,7 @@ class ContextualWordReplacer:
     MAX_RULE_CHARS = 16
     MAX_RULE_TOKENS = 4
 
-    def __init__(self, semantic_learner, char_sim=0.85, sem_sim=0.75, protected_words=None, commonness_func=None):
+    def __init__(self, semantic_learner, char_sim=0.85, sem_sim=0.75, protected_words=None, commonness_func=None, end_ratio_func=None):
         self.semantic_learner = semantic_learner
         self.char_sim = char_sim
         self.sem_sim = sem_sim
@@ -1186,6 +1186,8 @@ class ContextualWordReplacer:
         self.protected_words = protected_words if protected_words is not None else set()
         # 文字列 -> 「その文字列を含む発言の割合」(記憶内の出現頻度)。None なら頻度による判断はしない
         self.commonness_func = commonness_func
+        # 文字 -> 「その出現のうち発言の末尾にある割合」。None なら区切りの判断はしない
+        self.end_ratio_func = end_ratio_func
         self._rule_cache: dict[tuple, list[dict]] = {}
 
     MIN_ANCHOR_CHARS = 2  # 差分の前後で、これ以上続く共通部分だけを「変わっていない部分」とみなす
@@ -1213,12 +1215,7 @@ class ContextualWordReplacer:
         return ratio is not None and ratio >= self.FORCED_SPLIT_COMMON_RATIO
 
     def _is_rare(self, text: str) -> bool:
-        """記憶の中で稀な文字列か。頻度が分からないときは稀とは言えない (安全側＝文脈を要求する)
-
-        1文字は、頻度が低くても他の語の一部 (「かわいい」の「わ」など) でありうるので、稀な語とはみなさない。
-        """
-        if len(text) < self.MIN_RULE_CHARS:
-            return False
+        """記憶の中で稀な文字列か。頻度が分からないときは稀とは言えない (安全側＝文脈を要求する)"""
         ratio = self._doc_ratio(text)
         return ratio is not None and ratio < self.RARE_WORD_RATIO
 
@@ -1347,6 +1344,13 @@ class ContextualWordReplacer:
                 rule_new = ["".join(rule_new)]
                 if not self._is_usable_rule(rule_old, rule_new):
                     continue
+                whole_sentence = bool(whole or named) and i1 == 0 and i2 == len(before_tokens)
+                # 文の一部を差し替えるルールは「語」に限る。句読点や記号を含むものは文末や節なので、
+                # 適用すると返信の言い回しそのものが別の文に化ける (「見せて～？」→「みたいの？」など)
+                if not whole_sentence and not named and (
+                    self._crosses_phrase("".join(rule_old)) or self._crosses_phrase(rule_new[0])
+                ):
+                    continue
                 start = span_start + offset
                 end = start + len(core_text)
                 replacements.append({
@@ -1355,9 +1359,17 @@ class ContextualWordReplacer:
                     "left_text": before_text[max(0, start - window):start],
                     "right_text": before_text[end:end + window],
                     # 発言まるごとの入れ替えか。一部を取り出しただけのルールは「文全体」ではない
-                    "whole_sentence": bool(whole or named) and i1 == 0 and i2 == len(before_tokens),
+                    "whole_sentence": whole_sentence,
                 })
         return replacements
+
+    BOUNDARY_END_RATIO = 0.5  # 出現のうちこの割合以上が発言の末尾にある文字は、区切りとみなす
+
+    def _crosses_phrase(self, text: str) -> bool:
+        """区切りとして学習した文字を含むか。何が区切りかは記憶から決める。登録語 (名前) は除く。"""
+        if self.end_ratio_func is None or text in self.protected_words:
+            return False
+        return any(self.end_ratio_func(c) >= self.BOUNDARY_END_RATIO for c in set(text))
 
     @staticmethod
     def _adjacent_match(actual: str, expected: str, from_end: bool) -> int:
@@ -1484,6 +1496,7 @@ class ContextualWordReplacer:
 
         # 最新の履歴を優先
         all_rules.reverse()
+        self.last_applied: list[tuple[str, str]] = []  # この呼び出しで入れ替えた (元の語, 新しい語)
 
         # 入力文をトークナイズ。置換したい語は、助詞などとくっついていても
         # 単独のトークンとして切り出す (でないとルールと照合できない)。
@@ -1502,6 +1515,7 @@ class ContextualWordReplacer:
                     continue
                 if self._match_context_and_semantics(tokens, i, rule):
                     logger.info(f"文脈置換適用: {tokens[i:i+len(rule['old'])]} -> {rule['new']} (文脈: {rule['left_text']}_{rule['right_text']})")
+                    self.last_applied.append(("".join(tokens[i:i + len(rule["old"])]), "".join(rule["new"])))
                     # トークンリストを書き換え
                     tokens[i:i+len(rule['old'])] = rule['new']
                     i += len(rule['new'])
@@ -1541,6 +1555,7 @@ class ChunkComposer:
         self.max_seed_replies = max(1, int(max_seed_replies))
         self.transitions: dict[str, Counter] = {}
         self.starts: Counter = Counter()
+        self.trigrams: set[tuple[str, str, str]] = set()  # 記憶に実際にある3区切りの並び (文頭・文末を含む)
         self.chunk_counts: Counter = Counter()
         # roleを固定ラベルで付けず、左右の出現文脈を潜在的な機能表現として保持する。
         self.left_context: dict[str, Counter] = {}
@@ -1575,6 +1590,7 @@ class ChunkComposer:
         counts: Counter = Counter()
         left_context: dict[str, Counter] = {}
         right_context: dict[str, Counter] = {}
+        self.trigrams = set()
         # 末尾の記憶を使う。発言をまたいだ遷移は絶対に学習しない。
         usable = entries[-max_entries:]
         for entry in usable:
@@ -1587,6 +1603,7 @@ class ChunkComposer:
             if not chunks:
                 continue
             starts[chunks[0]] += 1
+            self._add_trigrams(chunks)
             counts.update(chunks)
             for i, chunk in enumerate(chunks):
                 left = chunks[i - 1] if i else self.BOS
@@ -1604,12 +1621,17 @@ class ChunkComposer:
         self.ready = bool(starts and transitions)
         self._trained_size = len(entries)
 
+    def _add_trigrams(self, chunks: list[str]) -> None:
+        seq = [self.BOS, *chunks, self.EOS]
+        self.trigrams.update(zip(seq, seq[1:], seq[2:]))
+
     def observe(self, text: str) -> None:
         """学習済みモデルへ新しいボット発言を増分追加する。"""
         chunks = self.tokenize(text)
         if not chunks:
             return
         self.starts[chunks[0]] += 1
+        self._add_trigrams(chunks)
         self.chunk_counts.update(chunks)
         for i, chunk in enumerate(chunks):
             left = chunks[i - 1] if i else self.BOS
@@ -1711,6 +1733,10 @@ class ChunkComposer:
                     continue
                 choices = row.most_common(self.max_candidates)
                 for nxt, _count in choices:
+                    # 直前の2区切りからのつながりが、記憶に実際にあるものだけを許す (文法の崩れを防ぐ)
+                    before = beam.chunks[-2] if len(beam.chunks) >= 2 else self.BOS
+                    if (before, last, nxt) not in self.trigrams:
+                        continue
                     if nxt == self.EOS:
                         text = ''.join(beam.chunks).strip()
                         if len(beam.chunks) >= 2 and len(text) >= 4:
@@ -1905,6 +1931,7 @@ class Himawaria:
             semantic_learner=self.semantic_learner,
             protected_words=self.tokenizer.forced_words,
             commonness_func=self._string_doc_ratio,
+            end_ratio_func=self._char_end_ratio,
         )
         self.chunk_composer = ChunkComposer(
             tokenizer=self.tokenizer,
@@ -1914,10 +1941,15 @@ class Himawaria:
             max_candidates=120,
             max_seed_replies=16,
         )
-        self.chunk_generation_enabled = True
+        self.chunk_generation_enabled = True  # 合成は別の文をつなげることがあるので、使うときだけ True にする
+        # 入れ替えた語について学習した返信があるときの使い方。"replace": 返事の代わりにする / "append": 後ろに続ける / None: 使わない
+        self.knowledge_mode: str | None = "replace"
         self._chunk_model_dirty = True
         self._commonness_cache: dict[str, float] = {}
         self._commonness_stamp = 0
+        self._char_total: Counter = Counter()
+        self._char_end: Counter = Counter()
+        self._char_stamp = 0
         self._semantic_trained_size: int | None = None
         self._unsaved = 0
         self._main_is_valid = False
@@ -2111,6 +2143,22 @@ class Himawaria:
             ratio = sum(1 for entry in sentences if text in _entry_text(entry)) / size
             self._commonness_cache[text] = ratio
         return ratio
+
+    END_MIN_COUNT = 10  # これより出現が少ない文字は、区切りかどうか判断しない
+
+    def _char_end_ratio(self, char: str) -> float:
+        """その文字の出現のうち、発言の末尾にある割合。記憶が1割増減するまで集計を使い回す。"""
+        sentences = self.memory["sentence"]
+        size = len(sentences)
+        if not self._char_stamp or abs(size - self._char_stamp) > 0.1 * size:
+            # 同じ発言の繰り返しに引きずられないよう、異なる発言だけを数える
+            texts = {e[0].strip() for e in sentences if len(e) >= 2 and _is_trainable(e[0], e[1])}
+            self._char_total = Counter(c for t in texts for c in t)
+            self._char_end = Counter(t[-1] for t in texts)
+            self._char_stamp = size
+            self.contextual_word_replacer._rule_cache.clear()
+        total = self._char_total[char]
+        return self._char_end[char] / total if total >= self.END_MIN_COUNT else 0.0
 
     def _invalidate_indexes(self):
         """先頭削除・途中挿入でidxがずれたとき、各モデルの全再構築を予約する"""
@@ -2643,10 +2691,74 @@ class Himawaria:
                     return True
         return False
 
+    FRAME_MIN_CHARS = 2  # 共通部分 (枠) がこれより短い組は、同じ言い回しとはみなさない
+
+    def _strip_end(self, text: str) -> str:
+        """末尾の区切り文字 (記憶から学んだもの) を落とす。「どうよ？」と「どうよ」を同じ枠にする。"""
+        while text and self._char_end_ratio(text[-1]) >= ContextualWordReplacer.BOUNDARY_END_RATIO:
+            # 絵文字の後ろの異体字セレクタなど (Unicodeの結合文字) は、直前の文字とまとめて落とす
+            mark = unicodedata.category(text[-1]).startswith("M")
+            text = text[:-2] if mark else text[:-1]
+        return text
+
+    def _is_reusable_pair(self, after: str, before: str) -> bool:
+        """置換ルールの材料にしてよい組か。
+
+        違う部分を伏せて残る前後の枠 (「〇〇ってどうよ」など) があり、かつ次のどちらかなら True。
+          - その枠が、記憶の中でこの2つ以外の語にも使われている
+          - 元の発言の語が、その返信でも使われている (「Xってどうよ」→「Xサイコー」)。
+            この場合は学習した直後の1例でも、語を差し替える場所だと分かる
+        名前だけの入れ替えは常に True。
+        """
+        names = sorted(self.tokenizer.forced_words, key=len, reverse=True)
+        if names:
+            pattern = re.compile("|".join(map(re.escape, names)))
+            if pattern.sub("\0", after) == pattern.sub("\0", before):
+                return True
+        a, b = self._strip_end(after), self._strip_end(before)
+        head = len(os.path.commonprefix([a, b]))
+        tail = len(os.path.commonprefix([a[head:][::-1], b[head:][::-1]]))
+        prefix, suffix = a[:head], a[len(a) - tail:]
+        if head + tail < self.FRAME_MIN_CHARS:
+            return False
+        fillers = {a[head:len(a) - tail], b[head:len(b) - tail]}
+        if any(len(f) > ContextualWordReplacer.MAX_RULE_CHARS for f in fillers):
+            return False  # 伏せた部分が長いのは、語の違いではなく別の文
+        old = b[head:len(b) - tail]
+        sentences = self.memory["sentence"]
+        if old and any(
+            _entry_text(source) == before and old in _entry_text(reply)
+            for source, reply in zip(sentences, sentences[1:])
+        ):
+            return True
+        for entry in sentences:
+            text = _entry_text(entry)
+            if not (prefix in text and suffix in text):
+                continue
+            text = self._strip_end(text)
+            if len(text) <= head + tail or not (text.startswith(prefix) and text.endswith(suffix)):
+                continue
+            filler = text[head:len(text) - tail]
+            if len(filler) <= ContextualWordReplacer.MAX_RULE_CHARS and filler not in fillers:
+                return True
+        return False
+
+    def _replacement_history(self) -> tuple[list[str], list[str]]:
+        """置換に使う履歴 (after, before)。枠を共有しない組は、過去に保存された分も使わない。"""
+        pairs = [
+            (a, b)
+            for a, b in zip(self.word_replacer_memory_after, self.word_replacer_memory_before)
+            if self._is_reusable_pair(a, b)
+        ]
+        return [a for a, _ in pairs], [b for _, b in pairs]
+
     def _remember_replacement(self, after: str, before: str):
         if not after or not before or after == before:
             return
         if DEFAULT_USER in (after, before):
+            return
+
+        if not self._is_reusable_pair(after, before):
             return
 
         # 保護単語が他の単語とくっつくルールが含まれるペアは記録しない
@@ -2678,8 +2790,13 @@ class Himawaria:
         起きたとき、それが新しい正規ルールとして学習されて永久に再生産される。
         名前の入れ替え (会話の間ずっと引き継ぎたいもの) だけを引き継ぐ。
         """
-        names = self.tokenizer.forced_words
-        if any((name in base) != (name in result) for name in names if name in base or name in result):
+        names = sorted(self.tokenizer.forced_words, key=len, reverse=True)
+        if not names or result == base:
+            return
+        # 名前の部分を伏せると同じ文になる場合 (＝名前だけが入れ替わった場合) に限る。
+        # チャンク合成の返信は元の発言と別の文なので、丸ごと置換ルールにしてはいけない
+        pattern = re.compile("|".join(map(re.escape, names)))
+        if pattern.sub("\0", base) == pattern.sub("\0", result):
             self._remember_replacement(result, base)
 
     def _remember_self_name(self, author) -> None:
@@ -2721,6 +2838,37 @@ class Himawaria:
         self.word_replacer_memory_before = self.word_replacer_memory_before[-limit:]
         self.memory["word_replacer_memory_after"] = self.word_replacer_memory_after
         self.memory["word_replacer_memory_before"] = self.word_replacer_memory_before
+
+    def _learned_reply(self, term: str) -> str | None:
+        """term だけの発言に対して教えられた返信 (「PHP===...」の形)。新しいものを優先する。"""
+        sentences = self.memory["sentence"]
+        key = self._strip_end(term.strip()).casefold()
+        if not key:
+            return None
+        for idx in range(len(sentences) - 2, -1, -1):
+            source, reply = sentences[idx], sentences[idx + 1]
+            if (
+                str(reply[1]) == "!output"
+                and _is_bot_entry(reply)
+                and self._strip_end(_entry_text(source).strip()).casefold() == key
+            ):
+                return _entry_text(reply)
+        return None
+
+    def _apply_knowledge(self, result: str, x: str) -> str:
+        """置換で入力から持ち込んだ語を知っていれば、その内容を返事に反映する。"""
+        if self.knowledge_mode not in ("replace", "append"):
+            return result
+        names = self.tokenizer.forced_words
+        for _old, term in self.contextual_word_replacer.last_applied:
+            if term in names or term not in x:
+                continue
+            learned = self._learned_reply(term)
+            if learned is None:
+                continue
+            logger.info("知識を反映: %s -> %s", term, learned)
+            return learned if self.knowledge_mode == "replace" else f"{result} {learned}"
+        return result
 
     def _remember_speaker_replacements(self, speaker: str):
         """話者名の置換 (入力者 <-> 類似発言の話者 / 自分の名前) を履歴に残す"""
@@ -2794,7 +2942,7 @@ class Himawaria:
         self._mark_bot_turn()
 
         result = self.contextual_word_replacer.execute_replace(
-            base_text, self.word_replacer_memory_after, self.word_replacer_memory_before, self.tokenizer.tokenize,
+            base_text, *self._replacement_history(), self.tokenizer.tokenize,
             self_names=self.my_names, base_speaker=self._person_name(base_user) or "",
         )
         result = result.replace("[YOU]", self.last_user)
@@ -2844,9 +2992,10 @@ class Himawaria:
         self._truncate_replacer_memory()
 
         result = self.contextual_word_replacer.execute_replace(
-            result, self.word_replacer_memory_after, self.word_replacer_memory_before, self.tokenizer.tokenize,
+            result, *self._replacement_history(), self.tokenizer.tokenize,
             self_names=self.my_names, base_speaker=self._person_name(self.last_bot_base_user) or "",
         )
+        result = self._apply_knowledge(result, x)
         result = result.replace("[YOU]", self.last_user)
         result = result.replace("[ME]", self._my_name())
 
