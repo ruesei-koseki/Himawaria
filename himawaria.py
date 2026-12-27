@@ -236,6 +236,15 @@ def _is_bot_entry(entry) -> bool:
     )
 
 
+def _is_composer_source(entry) -> bool:
+    """チャンク合成の繋がりを学ぶ発言か。自分が返した発言 ("!") 以外の会話を使う。
+
+    "!" を含めると、よく返す並びほど次も選ばれ、合成で崩れた文まで「実際にあった並び」になる。
+    他の人の発言と教えた返信 (!output) は使う。
+    """
+    return str(entry[1]) != "!" and _is_trainable(entry[0], entry[1])
+
+
 def _is_user_entry(entry) -> bool:
     """人間ユーザーの発言か (bot・システム・直接学習分を除く)。"""
     if _is_system_or_marker(entry):
@@ -1597,7 +1606,7 @@ class ChunkComposer:
             if not isinstance(entry, (list, tuple)) or len(entry) < 2:
                 continue
             text, speaker = entry[0], str(entry[1])
-            if not _is_bot_entry((text, speaker)):
+            if not _is_composer_source((text, speaker)):
                 continue
             chunks = self.tokenize(text)
             if not chunks:
@@ -2079,7 +2088,7 @@ class Himawaria:
         sentences.append([x, speaker])
         if _is_trainable(x, speaker):
             self.tokenizer.train([x])
-        if _is_bot_entry((x, speaker)):
+        if _is_composer_source((x, speaker)):
             if self.chunk_composer.ready and not self._chunk_model_dirty:
                 self.chunk_composer.observe(x)
             else:
