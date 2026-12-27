@@ -136,6 +136,11 @@ class SearchConfig:
     # 0.55だと「bot、」のような共通の呼びかけだけで超えてしまう (実際に 0.556 で誤爆した)。
     dense_only_min_sim: float = 0.70
     semantic_score_floor: float = 0.3  # 意味スコアの下限。これ以下のコサインは加点0、1.0で満点 (候補間の相対ではなく絶対尺度)
+    # --- チャンク合成の文脈チェック (値は仮。ログを見て調整する) ---
+    ref_input_min: float = 0.25  # 入力と参考元の発言の近さの下限
+    ref_conversation_min: float = 0.0  # 現在の会話と参考元の会話の近さの下限。0は足切りせず点数にだけ使う
+    gen_reference_weight: float = 0.6  # 生成途中の文と参考返信の近さの加点
+    gen_reference_min: float = 0.45  # 完成文と参考返信の近さの下限
 
 
 # ---------------------------------------------------------------------------
@@ -1542,6 +1547,7 @@ class _ChunkBeam:
     logprob: float
     relevance: float = 0.0
     finished: bool = False
+    reference: str = ""  # この経路の出発点になった参考返信
 
 
 class ChunkComposer:
@@ -1571,6 +1577,7 @@ class ChunkComposer:
         self.right_context: dict[str, Counter] = {}
         self.ready = False
         self._trained_size = -1
+        self.last_reference = ""  # 直近の合成で基準にした参考返信
 
     def tokenize(self, text: str) -> list[str]:
         # 意味語の境界は tokenize_words に任せ、間にある句読点・空白は
@@ -1692,6 +1699,8 @@ class ChunkComposer:
         reply_seeds: Sequence[tuple[str, float]],
         *,
         avoid: Sequence[str] = (),
+        reference_weight: float = 0.6,
+        reference_min: float = 0.45,
     ) -> str | None:
         """入力条件付きBeam Search。
 
@@ -1699,6 +1708,7 @@ class ChunkComposer:
         手掛かりとしてだけ使う。以降は入力との関連性・遷移確率・重複ペナルティを
         各ステップで評価する。
         """
+        self.last_reference = ""
         if not self.ready or not reply_seeds:
             return None
 
@@ -1729,7 +1739,9 @@ class ChunkComposer:
             seed_bonus = 0.20 * math.log(max(1e-4, seed_scores[first]))
             rel = self._relevance(first, query_vector)
             lex = self._lexical_relevance(first, query)
-            beams.append(_ChunkBeam((first,), seed_bonus + 0.55 * rel + 0.25 * lex, rel))
+            beams.append(_ChunkBeam(
+                (first,), seed_bonus + 0.55 * rel + 0.25 * lex, rel, reference=seed_texts[first]
+            ))
 
         avoid_norm = [unicodedata.normalize('NFKC', a or '').strip() for a in avoid if a]
         completed: list[_ChunkBeam] = []
@@ -1749,7 +1761,7 @@ class ChunkComposer:
                     if nxt == self.EOS:
                         text = ''.join(beam.chunks).strip()
                         if len(beam.chunks) >= 2 and len(text) >= 4:
-                            completed.append(_ChunkBeam(beam.chunks, beam.logprob + self._transition_logprob(last, nxt), beam.relevance, True))
+                            completed.append(_ChunkBeam(beam.chunks, beam.logprob + self._transition_logprob(last, nxt), beam.relevance, True, beam.reference))
                         continue
                     if len(beam.chunks) >= 2 and nxt == beam.chunks[-1] == beam.chunks[-2]:
                         continue
@@ -1780,6 +1792,8 @@ class ChunkComposer:
                         self._transition_logprob(last, nxt)
                         + 0.90 * semantic
                         + 0.42 * lexical
+                        # 参考返信の意味から離れていく経路は順位を下げる
+                        + reference_weight * self._reference_fit(text, beam.reference)
                     )
                     # 過去の直近返答と同一・酷似する経路にペナルティ。
                     normalized = unicodedata.normalize('NFKC', text).strip()
@@ -1789,7 +1803,9 @@ class ChunkComposer:
                              Levenshtein.normalized_similarity(normalized, old) >= 0.82
                              for old in avoid_norm):
                         step_score -= 1.25
-                    expanded.append(_ChunkBeam(seq, beam.logprob + step_score, semantic, False))
+                    expanded.append(_ChunkBeam(
+                        seq, beam.logprob + step_score, semantic, False, beam.reference
+                    ))
 
             if not expanded:
                 break
@@ -1818,6 +1834,12 @@ class ChunkComposer:
             if not beams:
                 break
 
+        # 完成した文は、参考返信から離れすぎていたら捨てる (途中の文は短いので、足切りは完成時だけ)
+        if self.semantic_space is not None and self.semantic_space.ready:
+            completed = [
+                item for item in completed
+                if self._reference_fit(''.join(item.chunks).strip(), item.reference) >= reference_min
+            ]
         if not completed:
             return None
 
@@ -1826,6 +1848,7 @@ class ChunkComposer:
             score = item.logprob / (max(1, len(item.chunks)) ** 0.72)
             score += 0.35 * self._relevance(text, query_vector)
             score += 0.18 * self._lexical_relevance(text, query)
+            score += 0.35 * self._reference_fit(text, item.reference)
             normalized = unicodedata.normalize('NFKC', text)
             for old in avoid_norm:
                 if normalized == old:
@@ -1873,7 +1896,14 @@ class ChunkComposer:
         if any(Levenshtein.normalized_similarity(result, old) >= 0.92 for old in avoid_norm if old):
             # 似た返答しか生成できないなら、無理に新文を捏造せず従来検索へ戻す。
             return None
+        self.last_reference = best.reference
         return result
+
+    def _reference_fit(self, text: str, reference: str) -> float:
+        """生成中の文と参考返信の意味の近さ。意味ベクトルが使えなければ0。"""
+        if self.semantic_space is None or not self.semantic_space.ready:
+            return 0.0
+        return self._relevance(text, self.semantic_space.embed_text(reference))
 
 # ---------------------------------------------------------------------------
 # 本体
@@ -2448,6 +2478,49 @@ class Himawaria:
                 )
         return total
 
+    def _text_fit(self, a: str, b: str) -> float:
+        """2つの発言の近さ。意味と文字の高い方。"""
+        lexical = _sparse_dot(
+            self.index.query_vector(tokenize_ngrams(a)), self.index.query_vector(tokenize_ngrams(b))
+        )
+        va, vb = self.semantic_learner.embed_text(a), self.semantic_learner.embed_text(b)
+        semantic = float(va @ vb) if va is not None and vb is not None else 0.0
+        return max(lexical, semantic, 0.0)
+
+    def _conversation_fit(self, idx: int, x: str, u: str) -> float | None:
+        """現在の会話と、参考元の発言の直前の会話の近さ (0〜1)。比べる履歴が無ければ None。
+
+        新しい順に同じ位置どうしを比べる。ユーザーとボットの役割が違う組は0点。
+        """
+        current = self._recent_lines(
+            x, u, lambda e: _is_trainable(e[0], e[1]) and e[0] != "init", self.config.context_lines
+        )
+        if not current:
+            return None
+        log = self.latest_log
+        prior = log[:-1] if log and log[-1] == [x, u] else log
+        roles = [
+            self._context_role(e) for e in reversed(prior)
+            if _is_trainable(e[0], e[1]) and e[0] != "init"
+        ][: len(current)]
+
+        sentences = self.memory["sentence"]
+        before = []
+        pos = idx - 1
+        lowest = max(0, idx - self.config.history_lookback)
+        while pos >= lowest and len(before) < len(current):
+            entry = sentences[pos]
+            if _is_trainable(entry[0], entry[1]):
+                before.append(entry)
+            pos -= 1
+
+        total = weight_sum = 0.0
+        for weight, text, role, old in zip((1.0, 0.65, 0.4, 0.25), current, roles, before):
+            weight_sum += weight
+            if role == self._context_role(old):
+                total += weight * self._text_fit(text, _entry_text(old))
+        return total / weight_sum if weight_sum else None
+
     def _turn_score(
         self,
         idx: int,
@@ -2622,22 +2695,39 @@ class Himawaria:
             seed_items = heapq.nlargest(48, scored_candidates, key=lambda it: it.final)
             seeds = []
             seen_seed_texts = set()
+            seed_refs: dict[str, _Candidate] = {}  # 参考返信 -> その候補
             for item in seed_items:
                 if item.idx + 1 >= len(sentences) or not _is_bot_entry(sentences[item.idx + 1]):
                     continue
                 reply_text = str(sentences[item.idx + 1][0])
                 if reply_text in seen_seed_texts:
                     continue
+                # 確認1: 入力 <-> 参考元の発言
+                input_fit = self._text_fit(x, _entry_text(sentences[item.idx]))
+                if input_fit < self.config.ref_input_min:
+                    continue
+                # 確認2: 現在の会話 <-> 参考元の会話
+                conversation_fit = self._conversation_fit(item.idx, x, u)
+                if conversation_fit is not None and conversation_fit < self.config.ref_conversation_min:
+                    continue
                 seen_seed_texts.add(reply_text)
-                seeds.append((reply_text, max(1e-4, min(1.0, item.final + 0.1))))
+                seed_refs[reply_text] = item
+                score = item.final + 0.3 * input_fit + 0.2 * (conversation_fit or 0.0)
+                seeds.append((reply_text, max(1e-4, min(1.0, score))))
                 if len(seeds) >= 24:
                     break
             generated = self.chunk_composer.compose(
                 x,
                 seeds,
                 avoid=(self.last_bot_response, self.last_bot_base),
+                # 確認3: 生成文 <-> 参考返信 (確認4の入力との近さは compose 内の既存の加点)
+                reference_weight=self.config.gen_reference_weight,
+                reference_min=self.config.gen_reference_min,
             )
             if generated:
+                # heart や last_bot_base を、実際に基準にした参考返信にそろえる
+                best = seed_refs[self.chunk_composer.last_reference]
+                source, response = sentences[best.idx], sentences[best.idx + 1]
                 logger.info("チャンク合成返信: %s", generated)
         if generated:
             response_text = generated
@@ -2961,6 +3051,7 @@ class Himawaria:
         self._truncate_replacer_memory()
 
         self.last_bot_response = result
+        self._push_log(result, "!")  # 次の文脈チェックで参照できるように残す
         return result
 
     def receive(
