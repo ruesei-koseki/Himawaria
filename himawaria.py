@@ -9,6 +9,8 @@
                             単語置換の類似判定・意味検索・意味スコアのすべてをここが担う
     DenseIndex           -- 記憶の全発言の意味ベクトル行列 (意味検索用、増分更新対応)
     TfidfIndex           -- 転置索引つきTF-IDF索引 (増分更新対応)
+    TranslationModel     -- IBM Model 1。「この語の発言には、この語の返事が来やすい」を学ぶ
+    AddresseeEstimator   -- 誰に向けた発言かの推定
     Himawaria            -- 学習・検索・応答の本体
 """
 from __future__ import annotations
@@ -141,16 +143,36 @@ class SearchConfig:
     ref_conversation_min: float = 0.0  # 現在の会話と参考元の会話の近さの下限。0は足切りせず点数にだけ使う
     gen_reference_weight: float = 0.6  # 生成途中の文と参考返信の近さの加点
     gen_reference_min: float = 0.45  # 完成文と参考返信の近さの下限
+    translation_score_weight: float = 0.08  # 入力と返事の相性 (IBM Model 1)。0で無効
+    topic_score_weight: float = 0.05  # 直近の話題と候補の近さ。0で無効
+    topic_decay_weights: tuple[float, ...] = (1.0, 0.6, 0.36, 0.22)
+    role_score_weight: float = 0.3  # その返事を言える立場か。初期値は仮で、train_reranker() が学び直す。0で無効
 
 
 # ---------------------------------------------------------------------------
 # ユーティリティ
 # ---------------------------------------------------------------------------
+def normalize_text(text: str) -> str:
+    """検索と意味ベクトル用の表記そろえ (全角半角・大文字小文字)。記憶と返信は原文のまま。"""
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+UNIGRAM_MARK = "\x01"  # TF-IDFで1文字のトークンを2-gramと区別する印
+UNIGRAM_WEIGHT = 0.25
+
+
+def index_tokens(text: str) -> list[str]:
+    """TF-IDF索引用: 文字2-gramに、低い重みで使う1文字を足す (1文字の入力も拾うため)。"""
+    normalized = _REPEAT_RE.sub(r"\1\1", normalize_text(text))
+    return [t for t in tokenize_ngrams(normalized) if len(t) >= 2] + [UNIGRAM_MARK + c for c in normalized if not c.isspace()]
+
+
 def tokenize_ngrams(text: str, n: int = 2) -> list[str]:
     """文字n-gram分割。連続文字の圧縮と数字列の保護を行う。"""
     if not text:
         return []
 
+    text = normalize_text(text)
     # 同じ文字の3回以上の連続は2文字に圧縮
     text = _REPEAT_RE.sub(r"\1\1", text)
     tokens: list[str] = []
@@ -321,7 +343,10 @@ class NgramTokenizer:
     def _pmi(self, c1: str, c2: str) -> float:
         """2文字の相互情報量 (PMI) を計算。文字種に依存せず、統計的な結合度を測る。"""
         bigram_count = self.bigram_counts.get(c1 + c2, 0)
-        if bigram_count == 0 or not self._total_chars or not self._total_bigrams:
+        if (
+            bigram_count == 0 or not self._total_chars or not self._total_bigrams
+            or not self.char_counts.get(c1) or not self.char_counts.get(c2)
+        ):
             return 0.0
 
         p_x = self.char_counts.get(c1, 0) / self._total_chars
@@ -329,7 +354,7 @@ class NgramTokenizer:
         p_xy = bigram_count / self._total_bigrams
 
         # PMI = log2( P(x,y) / (P(x)*P(y)) )
-        return math.log2(p_xy / (p_x * p_y + 1e-10))
+        return math.log2(p_xy / (p_x * p_y))
 
     def _segments(
         self, text: str, index: dict[str, list[int]], words: set[str]
@@ -495,8 +520,9 @@ class SemanticSpace:
     """
 
     _CHUNK = 20_000  # 文ベクトル化を一度に処理する発言数 (メモリ節約)
-    _ORDER_DIM = 256  # 語順bigramの特徴ハッシュ次元
-    _ORDER_WEIGHT = 0.85
+    _ORDER_DIM = 64  # 語順bigramの特徴ハッシュ次元
+    _MEANING_WEIGHT = 0.9  # 意味ブロックと語順ブロックは別々に正規化してから、この比で連結する
+    _ORDER_WEIGHT = 0.3
 
     def __init__(
         self,
@@ -505,7 +531,7 @@ class SemanticSpace:
         min_count: int = 2,
         cds: float = 0.75,
         shift: float = 1.0,
-        turn_weight: float = 0.0,
+        turn_weight: float = 0.2,
         max_repeat: int = 2,
         max_vocab: int = 30_000,
         cohesion_threshold: float = 0.4,
@@ -559,7 +585,19 @@ class SemanticSpace:
     def _tokens(self, text: str) -> list[str]:
         if self.tokenizer is None:
             return []
-        return [t for t in self.tokenizer.tokenize_words(text, self.cohesion_threshold) if self._keep_token(t)]
+        # 語にならない記号・絵文字も捨てずに1トークンにする (ありふれた記号はSIF重みで軽くなる)
+        text = normalize_text(text)
+        tokens: list[str] = []
+        cursor = 0
+        for word in self.tokenizer.tokenize_words(text, self.cohesion_threshold):
+            pos = text.find(word, cursor)
+            if pos < 0:
+                continue
+            tokens.extend(dict.fromkeys(c for c in text[cursor:pos] if not c.isspace()))
+            tokens.append(word)
+            cursor = pos + len(word)
+        tokens.extend(dict.fromkeys(c for c in text[cursor:] if not c.isspace()))
+        return [t for t in tokens if self._keep_token(t)]
 
     @staticmethod
     def _usable_text(text) -> bool:
@@ -613,8 +651,8 @@ class SemanticSpace:
             return
 
         tokenizer = NgramTokenizer()
-        tokenizer.train(texts)
-        tokenizer.register_words(forced_words)
+        tokenizer.train(normalize_text(t) for t in texts)
+        tokenizer.register_words(normalize_text(w) for w in forced_words)
         self.tokenizer = tokenizer
         sequences = [self._tokens(text) if text is not None else [] for text in sequence_texts]
 
@@ -699,7 +737,7 @@ class SemanticSpace:
                     if ids[a] == ids[b]:
                         continue
                     weight = 1.0 / (b - a)
-                    # 前から後ろへの共起だけを記録する。逆向きは別の観測で学習される。
+                    cooc[(ids[b], ids[a])] += weight  # 逆向きも数える (文末の語の行が空にならないように)
                     cooc[(ids[a], ids[b])] += weight
             current = list(dict.fromkeys(ids))[:10]
             if prev and self.turn_weight:
@@ -707,6 +745,7 @@ class SemanticSpace:
                     for c in current:
                         if p != c:
                             cooc[(p, c)] += self.turn_weight
+                            cooc[(c, p)] += self.turn_weight
             prev = current
         return cooc
 
@@ -921,10 +960,9 @@ class SemanticSpace:
         out[:, dim:2 * dim] *= 0.60
         out[:, 2 * dim:3 * dim] *= 0.60
         out[:, 3 * dim:4 * dim] *= 0.45
-        order = out[:, 4 * dim:]
-        order_norm = np.linalg.norm(order, axis=1, keepdims=True)
-        order[:] = np.where(order_norm > 1e-6, order / np.maximum(order_norm, 1e-6), 0.0)
-        order *= self._ORDER_WEIGHT
+        for block, weight in ((out[:, : 4 * dim], self._MEANING_WEIGHT), (out[:, 4 * dim:], self._ORDER_WEIGHT)):
+            block_norm = np.linalg.norm(block, axis=1, keepdims=True)
+            block[:] = np.where(block_norm > 1e-6, block / np.maximum(block_norm, 1e-6), 0.0) * weight
         norms = np.linalg.norm(out, axis=1, keepdims=True)
         out = np.where(norms > 1e-6, out / np.maximum(norms, 1e-6), 0.0).astype(np.float32)
         if remove_pc and self._sent_pc is not None:
@@ -1100,6 +1138,8 @@ class TfidfIndex:
                 continue  # 索引に存在しないトークンは無視
             idf = idf_cache[token] if idf_cache is not None else self._idf(doc_freq)
             weight = count * idf
+            if token.startswith(UNIGRAM_MARK):
+                weight *= UNIGRAM_WEIGHT
             if self.is_stop(token):
                 weight *= self.stop_token_weight  # 0にはしない: 「うん」のような全部がありふれた発言同士は、今まで通り一致できる
             vector[token] = weight
@@ -1111,7 +1151,7 @@ class TfidfIndex:
         doc_tokens: list[list[str]] = []
 
         for idx, entry in enumerate(entries):
-            tokens = tokenize_ngrams(_entry_text(entry))
+            tokens = index_tokens(_entry_text(entry))
             doc_tokens.append(tokens)
             unique = set(tokens)
             df.update(unique)
@@ -1128,7 +1168,7 @@ class TfidfIndex:
 
     def _append(self, entries: Sequence):
         for entry in entries:
-            tokens = tokenize_ngrams(_entry_text(entry))
+            tokens = index_tokens(_entry_text(entry))
             idx = self.doc_count
             self.doc_count += 1
             unique = set(tokens)
@@ -1175,7 +1215,225 @@ class _Candidate:
     bot: float = 0.0
     style: float = 0.0
     semantic: float = 0.0
+    translation: float = 0.0
+    topic: float = 0.0
+    role: float = 0.0
+    features: tuple[float, ...] = ()
     final: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# 翻訳モデル (IBM Model 1): 発言 -> 返事 の語の対応
+# ---------------------------------------------------------------------------
+class TranslationModel:
+    """t(返事の語 | 発言の語) をEMで推定する。品詞などの前提知識は使わない。"""
+
+    NULL = "\x00"  # どの発言の語にも対応しない返事の語の受け皿
+
+    def __init__(self, iterations: int = 5, max_pairs: int = 50_000, max_tokens: int = 30, smoothing: float = 0.2):
+        self.iterations = iterations
+        self.max_pairs = max_pairs
+        self.max_tokens = max_tokens
+        self.smoothing = smoothing
+        self.table: dict[str, dict[str, float]] = {}
+        self.background: dict[str, float] = {}
+
+    def fit(self, pairs: Sequence[tuple[list[str], list[str]]]) -> None:
+        data = [
+            (Counter([self.NULL, *q[: self.max_tokens]]), Counter(r[: self.max_tokens]))
+            for q, r in pairs[-self.max_pairs :] if q and r
+        ]
+        counts: Counter = Counter()
+        for _q, r in data:
+            counts.update(r)
+        total = sum(counts.values())
+        self.background = {w: c / total for w, c in counts.items()}
+        table: dict[str, dict[str, float]] = {}
+        uniform = 1.0 / max(1, len(counts))
+        for _ in range(self.iterations):
+            expected: dict[str, dict[str, float]] = {}
+            for q, r in data:
+                for word, rc in r.items():
+                    probs = [(src, sc * table.get(src, {}).get(word, uniform)) for src, sc in q.items()]
+                    z = sum(p for _, p in probs)
+                    if z <= 0:
+                        continue
+                    for src, p in probs:
+                        row = expected.setdefault(src, {})
+                        row[word] = row.get(word, 0.0) + rc * p / z
+            table = {}
+            for src, row in expected.items():
+                z = sum(row.values())
+                # 小さすぎる確率は捨ててメモリを抑える
+                table[src] = {w: c / z for w, c in row.items() if c / z > 1e-4}
+        self.table = table
+
+    def score(self, query: list[str], reply: list[str]) -> float:
+        """0〜1。返事の語が、発言を見ないときよりどれだけ出やすくなるか (ありふれた返事は有利にならない)。"""
+        if not self.table or not query or not reply:
+            return 0.0
+        source = [self.NULL, *query[: self.max_tokens]]
+        rows = [self.table.get(w, {}) for w in source]
+        gains = []
+        for word in reply[: self.max_tokens]:
+            base = self.background.get(word)
+            if not base:
+                continue
+            p = sum(row.get(word, 0.0) for row in rows) / len(rows)
+            gains.append(math.log(((1 - self.smoothing) * p + self.smoothing * base) / base))
+        return max(0.0, math.tanh(sum(gains) / len(gains))) if gains else 0.0
+
+
+# ---------------------------------------------------------------------------
+# 宛先推定: 誰に向けた発言か
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Address:
+    speaker: str
+    to: str | None  # 相手の名前。AddresseeEstimator.ME は自分(bot)。None は特定の相手なし・判断できない
+    confidence: float
+    reason: str  # "explicit"(指定) / "learned"(推定) / "unknown"(学習できていない)
+
+
+class AddresseeEstimator:
+    """誰に向けた発言かを、候補ごとの手がかりの重みを記憶から学んで推定する (条件付きロジット)。
+
+    呼び方・順番・閾値は決め打ちしない。重みは全部0から学び、正則化の強さも検証データで選ぶ。
+    正解は、記録された宛先があればそれ、無ければ「次に話した別の人」。
+    """
+
+    ME = "!me"
+    NOBODY = "!nobody"
+    MAX_TURNS = 20_000  # 計算量の上限
+    STEPS = 300
+    L2_GRID = (1e-4, 1e-3, 1e-2, 1e-1)
+
+    def __init__(self):
+        self.weights: dict[str, float] = {}
+
+    @staticmethod
+    def find_names(text: str, names: dict[str, str]) -> list[tuple[str, str, str, str]]:
+        """[(人, 直前の文字, 直後の文字, 表記)]。names は {本文中の表記: 人}。長い表記を優先する。"""
+        if not names:
+            return []
+        pattern = "|".join(map(re.escape, sorted(names, key=len, reverse=True)))
+        return [
+            (names[m.group()], text[max(0, m.start() - 1) : m.start()] or "^", text[m.end() : m.end() + 1] or "$", m.group())
+            for m in re.finditer(pattern, text)
+        ]
+
+    def _candidates(self, text, speaker, history, names, reply_score) -> dict[str, dict[str, float]]:
+        """{候補: {手がかり: 値}}。history は (本文, 話者) の新しい順。"""
+        result: dict[str, dict[str, float]] = {self.NOBODY: {"nobody": 1.0}}
+
+        def features(person):
+            if person not in result:
+                result[person] = {"me": 1.0} if person == self.ME else {"other": 1.0}
+            return result[person]
+
+        rank = 0
+        for old_text, person in history:
+            if person == speaker or person in result:
+                continue
+            row = features(person)
+            row[f"rank:{rank}"] = 1.0
+            if reply_score:
+                row["fit"] = reply_score(old_text, text)
+            rank += 1
+        for person, before, after, surface in self.find_names(text, names):
+            if person == speaker:
+                continue
+            row = features(person)
+            for key in ("named", f"before:{before}", f"after:{after}", f"name:{surface}"):
+                row[key] = row.get(key, 0.0) + 1.0
+        return result
+
+    def fit(self, turns: Sequence, names: dict[str, str], reply_score=None) -> None:
+        """turns は (本文, 話者, 記録された宛先)。None は会話の切れ目。reply_score(前, 今, 位置)。"""
+        self.weights = {}
+        if np is None:
+            return
+        turns = turns[-self.MAX_TURNS :]
+        examples = []  # (候補の手がかり, 正解の候補)
+        history: list[tuple[str, str]] = []
+        for i, current in enumerate(turns):
+            if current is None:
+                history = []
+                continue
+            text, speaker, answer = current
+            if answer is None:
+                for later in turns[i + 1 :]:
+                    if later is None:
+                        break
+                    if later[1] != speaker:
+                        answer = later[1]
+                        break
+            if answer is not None:
+                scorer = (lambda old, new: reply_score(old, new, i)) if reply_score else None
+                candidates = self._candidates(text, speaker, history, names, scorer)
+                if len(candidates) > 1:
+                    examples.append((candidates, answer if answer in candidates else self.NOBODY))
+            history = [(text, speaker), *history][: LOG_LIMIT - 1]
+        if len(examples) < 2:
+            return
+
+        keys: dict[str, int] = {}
+        rows, cols, values, starts, answers, groups = [], [], [], [], [], []
+        count = 0
+        for n, (candidates, answer) in enumerate(examples):
+            starts.append(count)
+            for person, feats in candidates.items():
+                if person == answer:
+                    answers.append(count)
+                for key, value in feats.items():
+                    rows.append(count)
+                    cols.append(keys.setdefault(key, len(keys)))
+                    values.append(value)
+                groups.append(n)
+                count += 1
+        x = coo_matrix((values, (rows, cols)), shape=(count, len(keys))).tocsr()
+        starts, answers, groups = np.array(starts), np.array(answers), np.array(groups)
+        target = np.zeros(count)
+        target[answers] = 1.0
+
+        def probabilities(w):
+            z = x @ w
+            z = np.exp(z - np.maximum.reduceat(z, starts)[groups])
+            return z / np.add.reduceat(z, starts)[groups]
+
+        def train(use, l2):  # use: 学習に使う発言かどうか。Adamで最適化
+            w, m, v = np.zeros(len(keys)), np.zeros(len(keys)), np.zeros(len(keys))
+            mask = use[groups]
+            for step in range(1, self.STEPS + 1):
+                gradient = x.T @ ((probabilities(w) - target) * mask) / use.sum() + l2 * w
+                m = 0.9 * m + 0.1 * gradient
+                v = 0.999 * v + 0.001 * gradient**2
+                w -= 0.1 * (m / (1 - 0.9**step)) / (np.sqrt(v / (1 - 0.999**step)) + 1e-8)
+            return w
+
+        valid = np.arange(len(examples)) % 5 == 4
+        l2 = self.L2_GRID[-1]
+        if valid.any():
+            def loss(strength):
+                p = probabilities(train(~valid, strength))[answers][valid]
+                return -float(np.log(p + 1e-12).mean())
+
+            l2 = min(self.L2_GRID, key=loss)
+        w = train(np.ones(len(examples), dtype=bool), l2)
+        self.weights = {key: float(w[i]) for key, i in keys.items()}
+
+    def estimate(self, text, speaker, history, names, reply_score=None) -> Address:
+        if not self.weights:
+            return Address(speaker, None, 0.0, "unknown")
+        candidates = self._candidates(text, speaker, history, names, reply_score)
+        scores = {
+            person: sum(self.weights.get(k, 0.0) * v for k, v in feats.items())
+            for person, feats in candidates.items()
+        }
+        top = max(scores.values())
+        total = sum(math.exp(v - top) for v in scores.values())
+        person = max(scores, key=scores.get)  # 一番確率の高い候補をそのまま選ぶ (閾値なし)
+        return Address(speaker, None if person == self.NOBODY else person, math.exp(scores[person] - top) / total, "learned")
 
 
 # ---------------------------------------------------------------------------
@@ -1966,6 +2224,18 @@ class Himawaria:
             stop_min_docs=self.config.stop_min_docs,
         )
         self.dense = DenseIndex()
+        self.translation = TranslationModel()
+        self._translation_stamp: tuple[int, int] | None = None  # (学習時の記憶件数, 意味空間の版)
+        self._reply_token_cache: dict[str, list[str]] = {}
+        self._reusable_cache: dict[tuple[str, str], tuple[bool, int, int]] = {}
+        self.learned_weights: list[float] | None = None  # train_reranker() で学習した重み
+        self.addressee = AddresseeEstimator()
+        self._addressee_stamp: tuple[int, int] | None = None
+        self.last_address: Address | None = None  # 直近の入力の「誰が・誰に」
+        self._role_me = AddresseeEstimator.ME  # 返事をする人。重みの学習中だけ、実際に返事をした人にする
+        self._role_counts: dict[tuple, float] = {}
+        self._role_stamp: tuple[int, int] | None = None
+        self.silent_when_not_addressed = False  # True なら、他の人宛ての発言には返事をしない
         self.contextual_word_replacer = ContextualWordReplacer(
             semantic_learner=self.semantic_learner,
             protected_words=self.tokenizer.forced_words,
@@ -1997,6 +2267,7 @@ class Himawaria:
         self._init_tokenizer()
         # 話者名・自分の名前は本文中でも必ず1語として切り出す (名前置換の前提)
         self._register_names(entry[1] for entry in self.memory["sentence"] if len(entry) >= 2)
+        self._load_reranker()
 
         sentences = self.memory["sentence"]
         if sentences:
@@ -2041,6 +2312,9 @@ class Himawaria:
                 self._main_is_valid = path == memory_path
                 break
             logger.warning("記憶ファイルの形式が不正です: %s", path)
+
+        if not self.memory and (memory_path.exists() or backup_path.exists()):
+            raise RuntimeError(f"記憶ファイルを読めません。上書きを防ぐため停止します: {self.direc}")
 
         self.memory.setdefault("sentence", [])
         self.memory.setdefault("word_replacer_memory_after", [])
@@ -2102,7 +2376,7 @@ class Himawaria:
     # ------------------------------------------------------------------
     # 学習
     # ------------------------------------------------------------------
-    def learn_sentence(self, x: str, u: str, save: bool = True, direct_learning: bool = False):
+    def learn_sentence(self, x: str, u: str, save: bool = True, direct_learning: bool = False, to: str | None = None):
         """会話を記憶に追加する"""
         if u in self.my_names:
             speaker = "!output"
@@ -2115,7 +2389,7 @@ class Himawaria:
         self._register_names([speaker])
 
         sentences = self.memory["sentence"]
-        sentences.append([x, speaker])
+        sentences.append([x, speaker] if to is None else [x, speaker, to])
         if _is_trainable(x, speaker):
             self.tokenizer.train([x])
         if _is_composer_source((x, speaker)):
@@ -2126,6 +2400,7 @@ class Himawaria:
 
         overflow = len(sentences) - self.max_sentences + 1
         if overflow > 0:
+            overflow += self.max_sentences // 100  # まとめて削り、索引の全再構築を毎回起こさない
             del sentences[:overflow]
             self.heart = max(0, self.heart - overflow)
             self.pre_heart = max(0, self.pre_heart - overflow)
@@ -2137,7 +2412,7 @@ class Himawaria:
 
     def record(self):
         if self.current_voice:
-            self.learn_sentence(self.current_voice, "!")
+            self.learn_sentence(self.current_voice, "!", to=self.last_input_user or None)
             self.evaluate()
 
     def evaluate(self):
@@ -2203,12 +2478,17 @@ class Himawaria:
         """先頭削除・途中挿入でidxがずれたとき、各モデルの全再構築を予約する"""
         self.index.invalidate()
         self.dense.invalidate()
+        self._reusable_cache.clear()
+        self._translation_stamp = None
+        self._role_stamp = None
         self._chunk_model_dirty = True
 
     def _ensure_index(self):
         self.index.sync(self.memory["sentence"])
         self._ensure_semantic()
         self.dense.sync(self.memory["sentence"], self.semantic_learner)
+        self._ensure_translation()
+        self._ensure_roles()
 
     def _ensure_semantic(self, force: bool = False):
         """意味ベクトルは重いので、記憶が一定量増減したときだけ再学習する"""
@@ -2290,6 +2570,8 @@ class Himawaria:
         if idx + 2 < len(sentences):
             if sentences[idx+2][1] == "!" and self._has_good_tag(idx+2):
                 return False
+        if idx + 2 < len(sentences) and sentences[idx + 2][0] == "!bad":
+            return False
         return not self._is_duplicate(
             str(response_text),
             str(self.last_input_content or ""),
@@ -2361,7 +2643,9 @@ class Himawaria:
         if not query_vector:
             return []
         # 「bot、」由来の bo/ot/t、 や「って」だけで min_query_matches を満たせてしまうので、一致数は内容語で数える
-        query_set = set(self.index.content_tokens(query_tokens))
+        # 一致数は2-gramで数える。1文字の入力など、2-gramが索引に無いときだけ1文字を使う
+        bigrams = [t for t in query_tokens if not t.startswith(UNIGRAM_MARK) and t in self.index.postings]
+        query_set = set(self.index.content_tokens(bigrams or [t for t in query_tokens if t in self.index.postings]))
 
         min_required, candidate_floor, _reply_floor, _dense_ready, phase = self._retrieval_profile()
         min_matches = min(min_required, len(query_set))
@@ -2442,7 +2726,7 @@ class Himawaria:
             if not _is_trainable(item[0], item[1]):
                 continue
             role = self._context_role(item)
-            vector = self.index.query_vector(tokenize_ngrams(_entry_text(item)))
+            vector = self.index.query_vector(index_tokens(_entry_text(item)))
             if vector:
                 result.append((role, vector))
             if len(result) >= self.config.context_lines:
@@ -2460,7 +2744,7 @@ class Himawaria:
         while pos >= floor and len(historical) < self.config.context_lines:
             entry = sentences[pos]
             if len(entry) >= 2 and _is_trainable(entry[0], entry[1]):
-                vector = self.index.query_vector(tokenize_ngrams(_entry_text(entry)))
+                vector = self.index.query_vector(index_tokens(_entry_text(entry)))
                 if vector:
                     historical.append((self._context_role(entry), vector))
             pos -= 1
@@ -2481,7 +2765,7 @@ class Himawaria:
     def _text_fit(self, a: str, b: str) -> float:
         """2つの発言の近さ。意味と文字の高い方。"""
         lexical = _sparse_dot(
-            self.index.query_vector(tokenize_ngrams(a)), self.index.query_vector(tokenize_ngrams(b))
+            self.index.query_vector(index_tokens(a)), self.index.query_vector(index_tokens(b))
         )
         va, vb = self.semantic_learner.embed_text(a), self.semantic_learner.embed_text(b)
         semantic = float(va @ vb) if va is not None and vb is not None else 0.0
@@ -2581,18 +2865,18 @@ class Himawaria:
         history_semantic = None
         if cfg.history_score_weight:
             texts = self._recent_user_utterances(x, u)
-            history_vectors = [self.index.query_vector(tokenize_ngrams(text)) for text in texts]
+            history_vectors = [self.index.query_vector(index_tokens(text)) for text in texts]
             history_semantic = self._embed_many(texts)
         bot_vectors: list[dict[str, float]] = []
         bot_semantic = None
         if cfg.bot_history_score_weight:
             texts = self._recent_bot_utterances(x, u)
-            bot_vectors = [self.index.query_vector(tokenize_ngrams(text)) for text in texts]
+            bot_vectors = [self.index.query_vector(index_tokens(text)) for text in texts]
             bot_semantic = self._embed_many(texts)
         conversation_vector = self._conversation_vector(x, u) if cfg.context_score_weight else {}
         style_vector: dict[str, float] = {}
         if cfg.chara_style_weight and self.chara_style:
-            style_vector = self.index.query_vector(tokenize_ngrams(self.chara_style))
+            style_vector = self.index.query_vector(index_tokens(self.chara_style))
         # 候補すべての「入力との意味の近さ」を、密索引の行列積でまとめて求める
         semantics = (
             self.dense.similarities([idx for _, idx in candidates], query_semantic)
@@ -2600,6 +2884,14 @@ class Himawaria:
             else [0.0] * len(candidates)
         )
         floor = min(max(cfg.semantic_score_floor, 0.0), 0.99)
+        query_words = self._words(x) if cfg.translation_score_weight else []
+        topic = self._topic_vector(x, u) if cfg.topic_score_weight else None
+        topics = (
+            self.dense.similarities([idx for _, idx in candidates], topic)
+            if topic is not None else [0.0] * len(candidates)
+        )
+        sentences = self.memory["sentence"]
+        roles = self._current_roles(x, u) if cfg.role_score_weight else []
 
         items = [
             _Candidate(
@@ -2611,6 +2903,12 @@ class Himawaria:
                 bot=self._bot_history_score(idx, bot_vectors, bot_semantic) if bot_vectors else 0.0,
                 style=self.index.cosine(style_vector, idx + 1) if style_vector else 0.0,
                 semantic=semantics[n],
+                translation=(
+                    self.translation.score(query_words, self._words(_entry_text(sentences[idx + 1])))
+                    if query_words else 0.0
+                ),
+                topic=max(0.0, (topics[n] - floor) / (1.0 - floor)),
+                role=self._role_fit(_entry_text(sentences[idx + 1]), roles),
             )
             for n, (text_score, idx) in enumerate(candidates)
         ]
@@ -2620,38 +2918,371 @@ class Himawaria:
         history_norm = _normalize_scores([it.history for it in items])
         bot_norm = _normalize_scores([it.bot for it in items])
         style_norm = _normalize_scores([it.style for it in items])
+        short = 0.20 if _is_short_utterance(x) else 1.0
+        manual = self._manual_weights()
+        weights = self.learned_weights or manual
 
         for i, it in enumerate(items):
+            # 順番は _manual_weights と同じ
+            it.features = (
+                text_norm[i],
+                history_norm[i],
+                bot_norm[i],
+                short * max(0.0, (it.semantic - floor) / (1.0 - floor)),
+                it.translation,
+                it.topic,
+                it.role,
+            )
             it.final = (
-                cfg.text_score_weight * text_norm[i]
+                sum(w * f for w, f in zip(weights, it.features))
                 + cfg.context_score_weight * context_norm[i]
-                + cfg.history_score_weight * history_norm[i]
-                + cfg.bot_history_score_weight * bot_norm[i]
                 + (cfg.good_tag_bonus * text_norm[i] if it.good else 0.0)
                 + cfg.chara_style_weight * style_norm[i]
-                # 意味は候補間の相対 (min-max) ではなく絶対尺度で採点する。全員が意味的に遠ければ加点も0のまま
-                + cfg.semantic_score_weight
-                * (0.20 if _is_short_utterance(x) else 1.0)
-                * max(0.0, (it.semantic - floor) / (1.0 - floor))
             )
         return items
 
+    def _manual_weights(self) -> list[float]:
+        cfg = self.config
+        return [
+            cfg.text_score_weight, cfg.history_score_weight, cfg.bot_history_score_weight,
+            cfg.semantic_score_weight, cfg.translation_score_weight, cfg.topic_score_weight,
+            cfg.role_score_weight,
+        ]
+
+    # ------------------------------------------------------------------
+    # 誰が誰に
+    # ------------------------------------------------------------------
+    def _who(self, speaker) -> str | None:
+        """話者IDを人にそろえる。自分の発言は ME。システム行などは None。"""
+        name = str(speaker)
+        if name in BOT_OUTPUT_SPEAKERS or name in self.my_names:
+            return AddresseeEstimator.ME
+        return self._person_name(name)
+
+    def _call_names(self) -> dict[str, str]:
+        """{本文中の呼び名: 人}。settings の "aliases": {"話者名": ["あだ名", ...]} も使う。"""
+        names: dict[str, str] = {}
+        for entry in self.memory["sentence"]:
+            person = self._who(entry[1])
+            if person and person != AddresseeEstimator.ME:
+                names[person] = person
+        for person, aliases in self.settings.get("aliases", {}).items():
+            names.update({alias: person for alias in [person, *aliases]})
+        names.update({name: AddresseeEstimator.ME for name in self.my_names})
+        return {name: person for name, person in names.items() if name}
+
+    def _ensure_addressee(self) -> dict[str, str]:
+        names = self._call_names()
+        size = len(self.memory["sentence"])
+        stamp = self._addressee_stamp
+        if not stamp or stamp[1] != len(names) or abs(size - stamp[0]) >= max(20, stamp[0] // 10):
+            turns = []
+            for entry in self.memory["sentence"]:
+                who = self._who(entry[1])
+                if who is None or not _is_trainable(entry[0], entry[1]):
+                    turns.append(None if entry[0] not in SYSTEM_MARKERS else ("", "!mark", None))
+                    continue
+                to = self._who(entry[2]) if len(entry) > 2 else None
+                turns.append((entry[0], who, to))
+            turns = [t for t in turns if t is None or t[1] != "!mark"]
+            self.addressee.fit(turns, names, self._cross_reply_score())
+            self._addressee_stamp = (size, len(names))
+        return names
+
+    def _cross_reply_score(self):
+        """学習用の返事らしさ。記憶を交互の2組に分け、もう一方で学んだモデルで測る (答えの丸暗記を避ける)。"""
+        if not self.semantic_learner.ready:
+            return None
+        sentences = self.memory["sentence"]
+        pairs = self._reply_pairs()
+        models = [TranslationModel(), TranslationModel()]
+        for fold, model in enumerate(models):
+            model.fit([
+                (self._words(_entry_text(sentences[i])), self._words(_entry_text(sentences[i + 1])))
+                for i in pairs if (i // 50) % 2 != fold
+            ])
+        return lambda old, new, i: models[(i // 50) % 2].score(self._words(old), self._words(new))
+
+    def identify(self, x: str, u: str, to: str | None = None) -> Address:
+        """u の発言 x が誰に向けたものかを返す。to は返信先やメンションが分かる場合に指定する。"""
+        speaker = self._who(u) or str(u)
+        if to is not None:
+            return Address(speaker, self._who(to) or to, 1.0, "explicit")
+        self._ensure_index()
+        names = self._ensure_addressee()
+        history = [
+            (item[0], self._who(item[1])) for item in reversed(self.latest_log)
+            if item[0] != "init" and _is_trainable(item[0], item[1]) and self._who(item[1])
+        ]
+        reply_score = None
+        if self.translation.table:
+            reply_score = lambda old, new: self.translation.score(self._words(old), self._words(new))
+        return self.addressee.estimate(x, speaker, history, names, reply_score)
+
+    # ------------------------------------------------------------------
+    # 立場 (話を切り出した人が言う言葉か、横から入る人の言葉か)
+    # ------------------------------------------------------------------
+    ROLE_DEPTH = 3  # 何人前の発言まで見るか
+
+    def _current_roles(self, x: str, u: str) -> list[bool]:
+        """k個前の発言をしたのは、返事をする自分か。"""
+        log = self.latest_log
+        prior = log[:-1] if log and log[-1] == [x, u] else log
+        speakers = [
+            self._who(item[1]) for item in reversed(prior)
+            if item[0] != "init" and _is_trainable(item[0], item[1])
+        ][: self.ROLE_DEPTH]
+        return [who == self._role_me for who in speakers]
+
+    def _memory_roles(self, idx: int) -> list[bool]:
+        """記憶の返事 (idx+1) をした人は、返事先 (idx) のk個前の発言をした人か。"""
+        sentences = self.memory["sentence"]
+        responder = self._who(sentences[idx + 1][1])
+        roles: list[bool] = []
+        pos = idx - 1
+        lowest = max(0, idx - self.config.history_lookback)
+        while pos >= lowest and len(roles) < self.ROLE_DEPTH:
+            entry = sentences[pos]
+            if _is_trainable(entry[0], entry[1]):
+                roles.append(self._who(entry[1]) == responder)
+            pos -= 1
+        return roles
+
+    def _fit_roles(self, positions: Sequence[int]) -> None:
+        """返事に使われた語ごとに、どの立場で言われたかを数える。キー None は全体。"""
+        counts: Counter = Counter()
+        for i in positions:
+            words = {None, *self._words(_entry_text(self.memory["sentence"][i + 1]))}
+            for k, value in enumerate(self._memory_roles(i)):
+                for word in words:
+                    counts[(word, k, value)] += 1
+        self._role_counts = counts
+
+    def _ensure_roles(self) -> None:
+        if not self.config.role_score_weight or not self.semantic_learner.ready:
+            return
+        size = len(self.memory["sentence"])
+        stamp = self._role_stamp
+        if stamp and stamp[1] == self.semantic_learner.version and abs(size - stamp[0]) < max(20, stamp[0] // 10):
+            return
+        self._fit_roles(self._reply_pairs())
+        self._role_stamp = (size, self.semantic_learner.version)
+
+    def _role_fit(self, reply: str, current: list[bool]) -> float:
+        """0〜1。今の自分の立場で言える返事なら1、別の立場でしか言われていない言葉ほど0に近い。"""
+        counts = self._role_counts
+        words = set(self._words(reply))
+        if not counts or not words:
+            return 1.0
+        total = 0.0
+        for k, value in enumerate(current):
+            everyone = counts.get((None, k, True), 0) + counts.get((None, k, False), 0)
+            base = (counts.get((None, k, value), 0) + 1.0) / (everyone + 2.0)
+            ratios = []
+            for word in words:
+                seen = counts.get((word, k, True), 0) + counts.get((word, k, False), 0)
+                ratios.append(math.log((counts.get((word, k, value), 0) + base) / (seen + 1.0) / base))
+            total += min(0.0, sum(ratios) / len(ratios))
+        return math.exp(total)
+
+    # ------------------------------------------------------------------
+    # 翻訳モデル・話題
+    # ------------------------------------------------------------------
+    def _words(self, text: str) -> list[str]:
+        """意味空間と同じ切り方の語の列。意味空間が無ければ空。"""
+        if not self.semantic_learner.ready:
+            return []
+        words = self._reply_token_cache.get(text)
+        if words is None:
+            if len(self._reply_token_cache) >= 50_000:
+                self._reply_token_cache.clear()
+            words = self._reply_token_cache[text] = self.semantic_learner._tokens(text)
+        return words
+
+    def _reply_pairs(self) -> list[int]:
+        """学習に使う「発言 -> 返事」の発言側の位置。自分の出力("!")と !bad が付いた組は除く。"""
+        sentences = self.memory["sentence"]
+        result = []
+        for i in range(len(sentences) - 1):
+            source, reply = sentences[i], sentences[i + 1]
+            if not (_is_trainable(source[0], source[1]) and _is_trainable(reply[0], reply[1])):
+                continue
+            if str(reply[1]) == "!" or str(source[1]) == str(reply[1]):
+                continue
+            if i + 2 < len(sentences) and sentences[i + 2][0] == "!bad":
+                continue
+            result.append(i)
+        return result
+
+    def _fit_translation(self, positions: Sequence[int]) -> None:
+        sentences = self.memory["sentence"]
+        positions = positions[-self.translation.max_pairs :]
+        self.translation.fit([
+            (self._words(_entry_text(sentences[i])), self._words(_entry_text(sentences[i + 1])))
+            for i in positions
+        ])
+
+    def _ensure_translation(self) -> None:
+        """記憶が1割増えるか、意味空間(語の切り方)が変わったら学習し直す。"""
+        if not self.config.translation_score_weight or not self.semantic_learner.ready:
+            return
+        size = len(self.memory["sentence"])
+        stamp = self._translation_stamp
+        if stamp and stamp[1] == self.semantic_learner.version and abs(size - stamp[0]) < max(50, stamp[0] // 10):
+            return
+        self._reply_token_cache.clear()
+        self._fit_translation(self._reply_pairs())
+        self._translation_stamp = (size, self.semantic_learner.version)
+
+    def _topic_vector(self, x: str, u: str):
+        """直近の会話の意味ベクトルを、古いほど薄くして足したもの。"""
+        texts = self._recent_lines(
+            x, u, lambda e: _is_trainable(e[0], e[1]) and e[0] != "init", len(self.config.topic_decay_weights)
+        )
+        matrix = self._embed_many(texts)
+        if matrix is None:
+            return None
+        vec = sum(w * row for w, row in zip(self.config.topic_decay_weights, matrix))
+        norm = float(np.linalg.norm(vec))
+        return vec / norm if norm > 1e-6 else None
+
+    # ------------------------------------------------------------------
+    # 重みの学習 (順位学習のロジスティック回帰)
+    # ------------------------------------------------------------------
+    RERANKER_FILE = "reranker.json"
+
+    def _load_reranker(self) -> None:
+        path = self.direc / self.RERANKER_FILE
+        if not path.exists():
+            return
+        try:
+            weights = json.loads(path.read_text(encoding="utf8"))["weights"]
+            if len(weights) == len(self._manual_weights()):
+                self.learned_weights = [float(w) for w in weights]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            logger.warning("重みファイルを読めません: %s (%s)", path, e)
+
+    def _ranking_examples(self, positions: Sequence[int]) -> list[list[tuple[tuple[float, ...], float]]]:
+        """実際の「発言 -> 返事」ごとに、[(候補の特徴, 実際の返事との近さ)] を作る。"""
+        sentences = self.memory["sentence"]
+        saved = (self.latest_log, self.last_input_content, self.last_bot_response, self.last_bot_base)
+        examples = []
+        try:
+            for i in positions:
+                x, u = _entry_text(sentences[i]), str(sentences[i][1])
+                actual = _entry_text(sentences[i + 1])
+                self.latest_log = [list(e[:2]) for e in sentences[max(0, i - LOG_LIMIT + 1) : i + 1]]
+                self.last_input_content, self.last_bot_response, self.last_bot_base = x, "", ""
+                self._role_me = self._who(sentences[i + 1][1])
+                tokens = list(dict.fromkeys(index_tokens(x)))
+                semantic = self.semantic_learner.embed_text(x)
+                candidates = [
+                    c for c in self._collect_candidates(tokens, semantic, x)
+                    if abs(c[1] - i) > 1  # 正解そのものは候補に入れない
+                ]
+                if len(candidates) < 2:
+                    continue
+                scored = self._score_candidates(candidates, x, u, semantic)
+                scored = heapq.nlargest(40, scored, key=lambda it: it.features[0] + it.features[3])
+                examples.append([
+                    (it.features, self._text_fit(actual, _entry_text(sentences[it.idx + 1]))) for it in scored
+                ])
+        finally:
+            self.latest_log, self.last_input_content, self.last_bot_response, self.last_bot_base = saved
+            self._role_me = AddresseeEstimator.ME
+        return examples
+
+    @staticmethod
+    def _top1_quality(examples, weights) -> float:
+        """1位に選んだ返事が、実際の返事にどれだけ近いかの平均。"""
+        return sum(
+            max(ex, key=lambda item: sum(w * f for w, f in zip(weights, item[0])))[1] for ex in examples
+        ) / len(examples)
+
+    def train_reranker(self, max_queries: int = 600, min_queries: int = 100) -> dict | None:
+        """重みを記憶から学習する。検証データで手動の重みより良いときだけ採用する。
+
+        時間がかかるので会話中には呼ばない。結果は reranker.json に保存する。
+        """
+        if np is None:
+            return None
+        self._ensure_index()
+        positions = self._reply_pairs()
+        if len(positions) < min_queries or not self.semantic_learner.ready:
+            logger.info("重みの学習: データが足りません (%d組)", len(positions))
+            return None
+        held = self._rng.sample(positions, min(max_queries, len(positions) // 5))
+        held_set = set(held)
+        previous = self.learned_weights
+        self.learned_weights = None
+        # 学習に使う組を翻訳モデルから外す (答えを覚えた状態で重みを決めないように)
+        self._fit_translation([i for i in positions if i not in held_set])
+        self._fit_roles([i for i in positions if i not in held_set])
+        self._role_stamp = (len(self.memory["sentence"]), self.semantic_learner.version)
+        self._translation_stamp = (len(self.memory["sentence"]), self.semantic_learner.version)
+        examples = self._ranking_examples(held)
+        self._translation_stamp = None  # 次の応答で全部の組から学習し直す
+        self._role_stamp = None
+        self.learned_weights = previous
+        split = len(examples) * 3 // 4
+        train, valid = examples[:split], examples[split:]
+        diffs = []
+        for ex in train:
+            best = max(quality for _, quality in ex)
+            good = [f for f, quality in ex if quality >= best - 0.05]
+            bad = [f for f, quality in ex if quality < best - 0.2]
+            for positive in good[:5]:
+                for negative in bad[:10]:
+                    diffs.append(np.subtract(positive, negative))
+        if not diffs or not valid:
+            return None
+        data = np.array(diffs)
+        manual = np.array(self._manual_weights())
+        weights = manual.copy()
+        for _ in range(500):
+            p = 1.0 / (1.0 + np.exp(np.clip(data @ weights * 5.0, -30, 30)))
+            gradient = -5.0 * (p[:, None] * data).mean(axis=0) + 0.01 * (weights - manual)
+            weights = np.maximum(weights - 0.05 * gradient, 0.0)
+        if weights.sum() <= 0:
+            return None
+        weights *= manual.sum() / weights.sum()  # near_tie_threshold の尺度を保つ
+        result = {
+            "manual": self._top1_quality(valid, manual),
+            "learned": self._top1_quality(valid, weights),
+            "weights": [round(float(w), 4) for w in weights],
+        }
+        result["adopted"] = result["learned"] > result["manual"]
+        path = self.direc / self.RERANKER_FILE
+        if result["adopted"]:
+            self.learned_weights = result["weights"]
+            path.write_text(json.dumps({"weights": result["weights"]}), encoding="utf8")
+        else:
+            self.learned_weights = None
+            path.unlink(missing_ok=True)
+        logger.info("重みの学習: %s", result)
+        return result
+
     def _pick_best(self, scored: list[_Candidate], force: bool) -> _Candidate | None:
         cfg = self.config
-        top = heapq.nlargest(max(2, cfg.near_tie_pool_size), scored, key=lambda it: it.final)
-        best = top[0]
+        best = max(scored, key=lambda it: it.final)
 
         # 返信の根拠は「文字が合っている」か「意味が十分近い」のどちらか。尺度の違う2つの値は混ぜず、別々に判定する
         _min_matches, _candidate_floor, reply_floor, dense_ready, phase = self._retrieval_profile()
-        lexical_ok = best.text > reply_floor
-        semantic_ok = dense_ready and cfg.dense_candidates > 0 and best.semantic >= cfg.dense_only_min_sim
+        # 合格ラインを超えた候補だけを残してから順位を付ける
+        dense_ok = dense_ready and cfg.dense_candidates > 0
+        passed = [
+            it for it in scored
+            if it.text > reply_floor or (dense_ok and it.semantic >= cfg.dense_only_min_sim)
+        ]
         logger.debug("検索段階=%s / 記憶=%d / 返信閾値=%.3f", phase, self.index.doc_count, reply_floor)
-        if not (lexical_ok or semantic_ok):
+        if not passed:
             logger.info(
                 "返信見送り: TF-IDF類似度 (%.4f) も意味類似度 (%.4f) も不足 (force=%s)",
                 best.text, best.semantic, force,
             )
             return None
+        top = heapq.nlargest(max(2, cfg.near_tie_pool_size), passed, key=lambda it: it.final)
+        best = top[0]
 
         # 僅差なら上位からランダムに選んで単調さを避ける
         if len(top) >= 2 and best.final - top[1].final < cfg.near_tie_threshold:
@@ -2669,7 +3300,7 @@ class Himawaria:
             return None
 
         self._ensure_index()
-        query_tokens = list(dict.fromkeys(tokenize_ngrams(x)))
+        query_tokens = list(dict.fromkeys(index_tokens(x)))
         if not query_tokens:
             return None
 
@@ -2801,6 +3432,19 @@ class Himawaria:
         return text
 
     def _is_reusable_pair(self, after: str, before: str) -> bool:
+        """_check_reusable_pair の結果を覚える。不可だった組は、増えた記憶だけを調べ直す。"""
+        size, names = len(self.memory["sentence"]), len(self.tokenizer.forced_words)
+        cached = self._reusable_cache.get((after, before))
+        start = 0
+        if cached and cached[2] == names and cached[1] <= size:
+            if cached[0] or cached[1] == size:
+                return cached[0]
+            start = max(0, cached[1] - 1)
+        result = self._check_reusable_pair(after, before, start)
+        self._reusable_cache[(after, before)] = (result, size, names)
+        return result
+
+    def _check_reusable_pair(self, after: str, before: str, start: int = 0) -> bool:
         """置換ルールの材料にしてよい組か。
 
         違う部分を伏せて残る前後の枠 (「〇〇ってどうよ」など) があり、かつ次のどちらかなら True。
@@ -2824,7 +3468,7 @@ class Himawaria:
         if any(len(f) > ContextualWordReplacer.MAX_RULE_CHARS for f in fillers):
             return False  # 伏せた部分が長いのは、語の違いではなく別の文
         old = b[head:len(b) - tail]
-        sentences = self.memory["sentence"]
+        sentences = self.memory["sentence"][start:]
         if old and any(
             _entry_text(source) == before and old in _entry_text(reply)
             for source, reply in zip(sentences, sentences[1:])
@@ -2926,6 +3570,7 @@ class Himawaria:
         self.memory["word_replacer_memory_after"] = self.word_replacer_memory_after
         self.memory["word_replacer_memory_before"] = self.word_replacer_memory_before
         self.contextual_word_replacer._rule_cache.clear()
+        self._reusable_cache.clear()
         self._unsaved += 1
         self.save_data()
         return removed
@@ -3010,7 +3655,7 @@ class Himawaria:
             return
         sentences = self.memory["sentence"]
         pos = self.heart + 1
-        if pos < len(sentences) and sentences[pos][0] != x:
+        if pos == len(sentences) or (pos < len(sentences) and sentences[pos][0] != x):
             sentences.insert(pos, [x, "!system"])
             self._invalidate_indexes()  # 途中挿入でidxがずれるため全再構築
 
@@ -3061,6 +3706,7 @@ class Himawaria:
         is_active_learning: bool = True,
         reply: bool = True,
         force: bool = False,
+        to: str | None = None,
     ) -> str | None:
         if x is None or u is None:
             return None
@@ -3074,10 +3720,25 @@ class Himawaria:
             self._push_user_log(u)
         self._register_names([u])
 
+        if x in SYSTEM_MARKERS:  # 評価は会話ではないので、学習も検索もしない
+            self._insert_feedback_marker(x)
+            self.current_voice = None
+            if is_active_learning:
+                self.save_data()
+            return None
+        self.last_address = self.identify(x, u, to)  # 今の発言を履歴に入れる前に判断する
+        logger.info("宛先: %s -> %s (%.2f, %s)", u, self.last_address.to,
+                    self.last_address.confidence, self.last_address.reason)
         if is_active_learning:
-            self.learn_sentence(x, u)
-        self._insert_feedback_marker(x)
+            self.learn_sentence(x, u, to=to)
         self._push_log(x, u)
+        if (
+            self.silent_when_not_addressed and not force
+            and self.last_address.to not in (None, AddresseeEstimator.ME)
+            and self.last_address.confidence > 0.5  # 他の人宛ての確率が、それ以外の合計より高い
+        ):
+            self.current_voice = None
+            return None
 
         result = self.looking(x, u, reply=reply, force=force)
         if result is None:
@@ -3136,6 +3797,7 @@ if __name__ == "__main__":
 
     print("--- 初期学習中 ---")
     bot.update_tfidf_index()
+    print("重みの学習:", bot.train_reranker())
 
     print("\n--- 会話テスト ---")
     print("応答:", bot.receive("こんにちは", "ユーザー", is_active_learning=True))

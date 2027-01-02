@@ -174,11 +174,6 @@ async def on_ready():
     himawaria_instance.receive("通知: 貴方は目を覚ましました。", "!system", is_active_learning=is_active_learning, reply=True)
     lastMessage = ["通知: 貴方は目を覚ましました。", "!system"]
     messages.append(["通知: 貴方は目を覚ましました。", "!system"])
-    dt_now = datetime.datetime.now()
-    himawaria_instance.receive(dt_now.strftime('%Y / %m / %d %H : %M : %S'), "!systemClock")
-    lastMessage = [dt_now.strftime('%Y / %m / %d %H : %M : %S'), "!systemClock"]
-    messages.append([dt_now.strftime('%Y / %m / %d %H : %M : %S'), "!systemClock"])
-
 
 
 # 4. メッセージ受信イベント
@@ -348,9 +343,6 @@ async def cron():
             dt_now = datetime.datetime.now()
             
             if not done_zhihou and zhihou_span <= 0:
-                pattern = re.compile(r"(0|3)0 : [0-9][0-9]$")
-                if bool(pattern.search(dt_now.strftime('%Y/%m/%d %H:%M:%S'))):
-                    himawaria_instance.receive(dt_now.strftime('%Y/%m/%d %H:%M:%S'), "!systemClock")
                 done_zhihou = True
                 zhihou_span = 90
             if zhihou_span > 0:
@@ -435,9 +427,6 @@ async def cron():
 
                 dt = datetime.datetime.now()
                 himawaria_instance.receive("!command ignore", "!system", is_active_learning=is_active_learning)
-                pattern = re.compile(r"(0|3)0 : [0-9][0-9]$")
-                if bool(pattern.search(dt_now.strftime('%Y/%m/%d %H:%M:%S'))):
-                    himawaria_instance.receive(dt_now.strftime('%Y/%m/%d %H:%M:%S'), "!systemClock", is_active_learning=is_active_learning)
                 print("沈黙を検知")
                 if (mode == 2 and random.randint(0, 14) == 0) or (mode == 3 and random.randint(0, 11) == 0) or (mode == 1 and random.randint(0, 180) == 0):
                     result = himawaria_instance.speak_freely(is_active_learning=is_active_learning)
